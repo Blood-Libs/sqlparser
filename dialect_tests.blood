@@ -1,0 +1,69 @@
+/// Dialect-specific behavior, error span reporting, and recursion-limit safety tests.
+namespace sqlparser
+
+test "dialect quoting and string rules" {
+    // PostgreSQL dollar-quoted and escaped strings round-trip
+    let _ = verified_stmt(.PostgreSql, r"SELECT $$raw 'quote'$$, $fn$SELECT 1$fn$, E'line1\nline2'")?
+
+    // MySQL backticks and double-quoted strings round-trip
+    let _ = verified_stmt(.MySql, "SELECT `select`, \"double quoted\" FROM `my_table`")?
+
+    // SQLite bracketed identifiers round-trip
+    let _ = verified_stmt(.Sqlite, "SELECT [first name], [order] FROM [user data] WHERE [id] = ?1")?
+
+    // ANSI rejects backtick identifiers at tokenizer level
+    let r: Result<Statement, Error> = try { parse_statement(.Ansi, "SELECT `col` FROM t")? }
+    assert r is .Err(e) && e.kind == .Tokenizer && e.span.start.column == 8u64
+
+    // ANSI rejects PostgreSQL `::` cast
+    let r2: Result<Statement, Error> = try { parse_statement(.Ansi, "SELECT x::INT FROM t")? }
+    assert r2 is .Err(e2) && e2.kind == .Parser && e2.span.start.column == 9u64
+
+    // ANSI rejects unary `!`
+    let r3: Result<Statement, Error> = try { parse_statement(.Ansi, "SELECT !flag FROM t")? }
+    assert r3 is .Err(e3) && e3.kind == .Parser && e3.span.start.column == 8u64
+}
+
+test "parser error spans report exact line and column" {
+    let sql1: str = "SELECT a, b\nFROM users\nWHERE id = "
+    let r1: Result<Statement, Error> = try { parse_statement(.PostgreSql, sql1)? }
+    assert r1 is .Err(e1)
+        && e1.kind == .Parser
+        && e1.span.start.line == 3u64
+        && e1.span.start.column == 12u64
+
+    let sql2: str = "SELECT a\nFROM users\nJOIN orders ON"
+    let r2: Result<Statement, Error> = try { parse_statement(.Ansi, sql2)? }
+    assert r2 is .Err(e2)
+        && e2.kind == .Parser
+        && e2.span.start.line == 3u64
+
+    let sql3: str = "INSERT INTO users (a, b)\nVALUES (1, 2)\nON CONFLICT (a) DO INVALID"
+    let r3: Result<Statement, Error> = try { parse_statement(.PostgreSql, sql3)? }
+    assert r3 is .Err(e3)
+        && e3.kind == .Parser
+        && e3.span.start.line == 3u64
+        && e3.span.start.column == 20u64
+
+    let sql4: str = "SELECT 1\nSELECT 2"
+    let r4: Result<Vec<Statement>, Error> = try { parse_sql(.Ansi, sql4)? }
+    assert r4 is .Err(e4)
+        && e4.kind == .Parser
+        && e4.span.start.line == 2u64
+        && e4.span.start.column == 1u64
+}
+
+test "parser enforces recursion limit safely" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("SELECT ")
+    for _ in 0u64..160u64 {
+        out.push_byte('(')
+    }
+    out.push_byte('1')
+    for _ in 0u64..160u64 {
+        out.push_byte(')')
+    }
+    let deep_sql: str = out.to_str() ?? ""
+    let r: Result<Statement, Error> = try { parse_statement(.Generic, deep_sql)? }
+    assert r is .Err(e) && e.kind == .RecursionLimit
+}

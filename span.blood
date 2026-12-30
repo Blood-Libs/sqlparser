@@ -1,0 +1,84 @@
+/// Source locations, spans, and structured SQL lexer/parser errors.
+namespace sqlparser
+
+/// One-based source position (`line`, `column`) and zero-based byte `offset`.
+@derive(Copy, Eq, Show)
+pub struct Location {
+    pub line: u64
+    pub column: u64
+    pub offset: u64
+}
+
+/// Construct a location at `(line, column, offset)`.
+pub fn Location.at(line: u64, column: u64, offset: u64) -> Location {
+    Location { line, column, offset }
+}
+
+/// Empty/sentinel location `(0, 0, 0)`.
+pub fn Location.empty() -> Location {
+    Location { line: 0, column: 0, offset: 0 }
+}
+
+/// Inclusive-start, exclusive-end source span.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: Location
+    pub end: Location
+}
+
+/// Construct a span from start and end locations.
+pub fn Span.new(start: Location, end: Location) -> Span {
+    Span { start, end }
+}
+
+/// Empty/sentinel span.
+pub fn Span.empty() -> Span {
+    Span { start: Location.empty(), end: Location.empty() }
+}
+
+/// Merge two spans into one covering from `a.start` to `b.end`.
+pub fn Span.union(a: Span, b: Span) -> Span {
+    Span { start: a.start, end: b.end }
+}
+
+/// Category of failure produced by the tokenizer or parser.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Tokenizer
+    Parser
+    RecursionLimit
+}
+
+/// Structured error with precise source `(line, column)` span.
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub span: Span
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        let prefix: str = match e.kind {
+            .Tokenizer => "sql tokenizer error",
+            .Parser => "sql parser error",
+            .RecursionLimit => "sql recursion limit",
+        }
+        s.push("$prefix at Line: ${e.span.start.line}, Column: ${e.span.start.column}: ${e.message}")
+    }
+}
+
+/// Create a tokenizer error at `span`.
+pub fn Error.tokenizer(message: str, span: Span) -> Error {
+    Error { kind: .Tokenizer, message: message.clone(), span }
+}
+
+/// Create a parser error at `span`.
+pub fn Error.parser(message: str, span: Span) -> Error {
+    Error { kind: .Parser, message: message.clone(), span }
+}
+
+/// Create a recursion-limit error at `span`.
+pub fn Error.recursion_limit(span: Span) -> Error {
+    Error { kind: .RecursionLimit, message: "recursion limit exceeded", span }
+}

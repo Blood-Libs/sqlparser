@@ -1,0 +1,1562 @@
+/// Canonical round-trip SQL formatter (`to_sql()`) for all AST nodes.
+namespace sqlparser
+
+priv fn write_escaped_single_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('\'')
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+}
+
+priv fn write_escaped_backslash_quoted(mut out: std.bytes.Bytes, s: str, quote: u8) {
+    out.push_byte(quote)
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        match b {
+            '\\' => { out.push_byte('\\'); out.push_byte('\\') },
+            '\n' => { out.push_byte('\\'); out.push_byte('n') },
+            '\r' => { out.push_byte('\\'); out.push_byte('r') },
+            '\t' => { out.push_byte('\\'); out.push_byte('t') },
+            _ => {
+                if b == quote {
+                    out.push_byte('\\')
+                    out.push_byte(quote)
+                } else {
+                    out.push_byte(b)
+                }
+            },
+        }
+    }
+    out.push_byte(quote)
+}
+
+priv fn write_ident(mut out: std.bytes.Bytes, id: Ident) {
+    match id.quote_style {
+        .None => out.push_str(id.value),
+        .Some(q) => {
+            let close: u8 = if q == '[' { ']' } else { q }
+            out.push_byte(q)
+            let bs: [u8] = id.value
+            for i in 0u64..bs.len() {
+                let b: u8 = bs[i]
+                if b == close {
+                    out.push_byte(close)
+                    out.push_byte(close)
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.push_byte(close)
+        },
+    }
+}
+
+priv fn write_object_name(mut out: std.bytes.Bytes, name: ObjectName) {
+    for i in 0u64..name.parts.len() {
+        if i > 0u64 {
+            out.push_byte('.')
+        }
+        write_ident(mut out, name.parts[i])
+    }
+}
+
+priv fn write_ident_list(mut out: std.bytes.Bytes, idents: [Ident]) {
+    for i in 0u64..idents.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        write_ident(mut out, idents[i])
+    }
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Number { value, is_long } => {
+            out.push_str(value)
+            if is_long {
+                out.push_byte('L')
+            }
+        },
+        .SingleQuotedString(s) => write_escaped_single_quoted(mut out, s),
+        .EscapedStringLiteral(s) => {
+            out.push_byte('E')
+            write_escaped_backslash_quoted(mut out, s, '\'')
+        },
+        .DollarQuotedString { value, tag } => write_dollar_quoted(mut out, value, tag),
+        .DoubleQuotedString(s) => {
+            out.push_byte('"')
+            let bs: [u8] = s
+            for i in 0u64..bs.len() {
+                let b: u8 = bs[i]
+                if b == '"' {
+                    out.push_byte('"')
+                    out.push_byte('"')
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.push_byte('"')
+        },
+        .HexStringLiteral(s) => {
+            out.push_str("X'")
+            out.push_str(s)
+            out.push_byte('\'')
+        },
+        .NationalStringLiteral(s) => {
+            out.push_byte('N')
+            write_escaped_single_quoted(mut out, s)
+        },
+        .Boolean(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        },
+        .Null => out.push_str("NULL"),
+        .Placeholder(p) => out.push_str(p),
+    }
+}
+
+priv fn write_dollar_quoted(mut out: std.bytes.Bytes, value: str, tag: Option<str>) {
+    out.push_byte('$')
+    if tag is .Some(t) {
+        out.push_str(t)
+    }
+    out.push_byte('$')
+    out.push_str(value)
+    out.push_byte('$')
+    if tag is .Some(t) {
+        out.push_str(t)
+    }
+    out.push_byte('$')
+}
+
+priv fn write_unary_op(mut out: std.bytes.Bytes, op: UnaryOperator) {
+    match op {
+        .Plus => out.push_byte('+'),
+        .Minus => out.push_byte('-'),
+        .Not => out.push_str("NOT "),
+        .BitwiseNot => out.push_byte('~'),
+        .BangNot => out.push_byte('!'),
+        .PGAbs => out.push_str("@ "),
+    }
+}
+
+priv fn write_binary_op(mut out: std.bytes.Bytes, op: BinaryOperator) {
+    let s: str = match op {
+        .Plus => "+",
+        .Minus => "-",
+        .Multiply => "*",
+        .Divide => "/",
+        .Modulo => "%",
+        .StringConcat => "||",
+        .Gt => ">",
+        .Lt => "<",
+        .GtEq => ">=",
+        .LtEq => "<=",
+        .Spaceship => "<=>",
+        .Eq => "=",
+        .NotEq => "<>",
+        .And => "AND",
+        .Or => "OR",
+        .Xor => "XOR",
+        .BitwiseOr => "|",
+        .BitwiseAnd => "&",
+        .BitwiseXor => "^",
+        .ShiftLeft => "<<",
+        .ShiftRight => ">>",
+        .MyIntegerDivide => "DIV",
+        .Arrow => "->",
+        .LongArrow => "->>",
+        .HashArrow => "#>",
+        .HashLongArrow => "#>>",
+        .AtArrow => "@>",
+        .ArrowAt => "<@",
+        .HashMinus => "#-",
+        .AtQuestion => "@?",
+        .AtAt => "@@",
+        .Question => "?",
+        .QuestionAnd => "?&",
+        .QuestionPipe => "?|",
+        .PGRegexMatch => "~",
+        .PGRegexIMatch => "~*",
+        .PGRegexNotMatch => "!~",
+        .PGRegexNotIMatch => "!~*",
+        .PGStartsWith => "^@",
+        .PGOverlap => "&&",
+        .Match => "MATCH",
+        .NotMatch => "NOT MATCH",
+        .Regexp => "REGEXP",
+        .NotRegexp => "NOT REGEXP",
+        .Glob => "GLOB",
+        .NotGlob => "NOT GLOB",
+    }
+    out.push_str(s)
+}
+
+priv fn write_datetime_field(mut out: std.bytes.Bytes, f: DateTimeField) {
+    match f {
+        .Year => out.push_str("YEAR"),
+        .Month => out.push_str("MONTH"),
+        .Week => out.push_str("WEEK"),
+        .Day => out.push_str("DAY"),
+        .Hour => out.push_str("HOUR"),
+        .Minute => out.push_str("MINUTE"),
+        .Second => out.push_str("SECOND"),
+        .Millisecond => out.push_str("MILLISECOND"),
+        .Microsecond => out.push_str("MICROSECOND"),
+        .Epoch => out.push_str("EPOCH"),
+        .Dow => out.push_str("DOW"),
+        .Doy => out.push_str("DOY"),
+        .Quarter => out.push_str("QUARTER"),
+        .Century => out.push_str("CENTURY"),
+        .Timezone => out.push_str("TIMEZONE"),
+        .TimezoneHour => out.push_str("TIMEZONE_HOUR"),
+        .TimezoneMinute => out.push_str("TIMEZONE_MINUTE"),
+        .Custom(s) => out.push_str(s),
+    }
+}
+
+priv fn write_opt_len(mut out: std.bytes.Bytes, len: Option<u64>) {
+    if len is .Some(n) {
+        out.push_byte('(')
+        out.push_u64(n)
+        out.push_byte(')')
+    }
+}
+
+priv fn write_tz(mut out: std.bytes.Bytes, tz: TimezoneInfo) {
+    match tz {
+        .None => {},
+        .WithTimeZone => out.push_str(" WITH TIME ZONE"),
+        .WithoutTimeZone => out.push_str(" WITHOUT TIME ZONE"),
+        .Tz => out.push_str("TZ"),
+    }
+}
+
+priv fn write_data_type(mut out: std.bytes.Bytes, dt: DataType) {
+    match dt {
+        .Char(l) => { out.push_str("CHAR"); write_opt_len(mut out, l) },
+        .Varchar(l) => { out.push_str("VARCHAR"); write_opt_len(mut out, l) },
+        .Text => out.push_str("TEXT"),
+        .TinyInt { length, unsigned } => {
+            out.push_str("TINYINT")
+            write_opt_len(mut out, length)
+            if unsigned { out.push_str(" UNSIGNED") }
+        },
+        .SmallInt { length, unsigned } => {
+            out.push_str("SMALLINT")
+            write_opt_len(mut out, length)
+            if unsigned { out.push_str(" UNSIGNED") }
+        },
+        .Int { length, unsigned } => {
+            out.push_str("INT")
+            write_opt_len(mut out, length)
+            if unsigned { out.push_str(" UNSIGNED") }
+        },
+        .Integer { length, unsigned } => {
+            out.push_str("INTEGER")
+            write_opt_len(mut out, length)
+            if unsigned { out.push_str(" UNSIGNED") }
+        },
+        .BigInt { length, unsigned } => {
+            out.push_str("BIGINT")
+            write_opt_len(mut out, length)
+            if unsigned { out.push_str(" UNSIGNED") }
+        },
+        .Real => out.push_str("REAL"),
+        .Float(p) => { out.push_str("FLOAT"); write_opt_len(mut out, p) },
+        .Double => out.push_str("DOUBLE"),
+        .DoublePrecision => out.push_str("DOUBLE PRECISION"),
+        .Decimal { precision, scale } => {
+            out.push_str("DECIMAL")
+            if precision is .Some(p) {
+                out.push_byte('(')
+                out.push_u64(p)
+                if scale is .Some(sc) {
+                    out.push_str(", ")
+                    out.push_u64(sc)
+                }
+                out.push_byte(')')
+            }
+        },
+        .Numeric { precision, scale } => {
+            out.push_str("NUMERIC")
+            if precision is .Some(p) {
+                out.push_byte('(')
+                out.push_u64(p)
+                if scale is .Some(sc) {
+                    out.push_str(", ")
+                    out.push_u64(sc)
+                }
+                out.push_byte(')')
+            }
+        },
+        .Boolean => out.push_str("BOOLEAN"),
+        .Bool => out.push_str("BOOL"),
+        .Date => out.push_str("DATE"),
+        .Time { precision, tz } => {
+            out.push_str("TIME")
+            write_opt_len(mut out, precision)
+            write_tz(mut out, tz)
+        },
+        .Timestamp { precision, tz } => {
+            out.push_str("TIMESTAMP")
+            write_opt_len(mut out, precision)
+            write_tz(mut out, tz)
+        },
+        .Interval => out.push_str("INTERVAL"),
+        .Bytea => out.push_str("BYTEA"),
+        .Blob(l) => { out.push_str("BLOB"); write_opt_len(mut out, l) },
+        .Binary(l) => { out.push_str("BINARY"); write_opt_len(mut out, l) },
+        .Varbinary(l) => { out.push_str("VARBINARY"); write_opt_len(mut out, l) },
+        .Uuid => out.push_str("UUID"),
+        .Json => out.push_str("JSON"),
+        .Jsonb => out.push_str("JSONB"),
+        .Serial => out.push_str("SERIAL"),
+        .BigSerial => out.push_str("BIGSERIAL"),
+        .Array(elem) => {
+            write_data_type(mut out, elem.view())
+            out.push_str("[]")
+        },
+        .Custom { name, modifiers } => {
+            write_object_name(mut out, name)
+            if !modifiers.is_empty() {
+                out.push_byte('(')
+                for i in 0u64..modifiers.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    out.push_str(modifiers[i])
+                }
+                out.push_byte(')')
+            }
+        },
+        .Unspecified => {},
+    }
+}
+
+priv fn write_order_by_expr(mut out: std.bytes.Bytes, ob: OrderByExpr) {
+    write_expr(mut out, ob.expr)
+    if ob.asc is .Some(is_asc) {
+        if is_asc { out.push_str(" ASC") } else { out.push_str(" DESC") }
+    }
+    if ob.nulls_first is .Some(nf) {
+        if nf { out.push_str(" NULLS FIRST") } else { out.push_str(" NULLS LAST") }
+    }
+}
+
+priv fn write_order_by_list(mut out: std.bytes.Bytes, items: [OrderByExpr]) {
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        write_order_by_expr(mut out, items[i])
+    }
+}
+
+priv fn write_window_frame_bound(mut out: std.bytes.Bytes, b: WindowFrameBound) {
+    match b {
+        .CurrentRow => out.push_str("CURRENT ROW"),
+        .Preceding(opt) => {
+            match opt {
+                .None => out.push_str("UNBOUNDED PRECEDING"),
+                .Some(e) => {
+                    write_expr(mut out, e.view())
+                    out.push_str(" PRECEDING")
+                },
+            }
+        },
+        .Following(opt) => {
+            match opt {
+                .None => out.push_str("UNBOUNDED FOLLOWING"),
+                .Some(e) => {
+                    write_expr(mut out, e.view())
+                    out.push_str(" FOLLOWING")
+                },
+            }
+        },
+    }
+}
+
+priv fn write_window_spec(mut out: std.bytes.Bytes, spec: WindowSpec) {
+    out.push_byte('(')
+    let need_space: bool = false
+    if spec.window_name is .Some(wn) {
+        write_ident(mut out, wn)
+        need_space = true
+    }
+    if !spec.partition_by.is_empty() {
+        if need_space { out.push_byte(' ') }
+        out.push_str("PARTITION BY ")
+        for i in 0u64..spec.partition_by.len() {
+            if i > 0u64 { out.push_str(", ") }
+            write_expr(mut out, spec.partition_by[i])
+        }
+        need_space = true
+    }
+    if !spec.order_by.is_empty() {
+        if need_space { out.push_byte(' ') }
+        out.push_str("ORDER BY ")
+        write_order_by_list(mut out, spec.order_by.view_of())
+        need_space = true
+    }
+    if spec.window_frame is .Some(wf) {
+        if need_space { out.push_byte(' ') }
+        match wf.units {
+            .Rows => out.push_str("ROWS "),
+            .Range => out.push_str("RANGE "),
+            .Groups => out.push_str("GROUPS "),
+        }
+        match wf.end_bound {
+            .None => write_window_frame_bound(mut out, wf.start_bound),
+            .Some(eb) => {
+                out.push_str("BETWEEN ")
+                write_window_frame_bound(mut out, wf.start_bound)
+                out.push_str(" AND ")
+                write_window_frame_bound(mut out, eb)
+            },
+        }
+    }
+    out.push_byte(')')
+}
+
+priv fn write_function_arg_expr(mut out: std.bytes.Bytes, arg: FunctionArgExpr) {
+    match arg {
+        .Expr(e) => write_expr(mut out, e),
+        .QualifiedWildcard(name) => {
+            write_object_name(mut out, name)
+            out.push_str(".*")
+        },
+        .Wildcard => out.push_byte('*'),
+    }
+}
+
+priv fn write_function_call(mut out: std.bytes.Bytes, f: FunctionCall) {
+    write_object_name(mut out, f.name)
+    out.push_byte('(')
+    if f.distinct {
+        out.push_str("DISTINCT ")
+    }
+    for i in 0u64..f.args.len() {
+        if i > 0u64 { out.push_str(", ") }
+        match f.args[i] {
+            .Unnamed(ae) => write_function_arg_expr(mut out, ae),
+            .Named { name, arg } => {
+                write_ident(mut out, name)
+                out.push_str(" => ")
+                write_function_arg_expr(mut out, arg)
+            },
+        }
+    }
+    if !f.order_by.is_empty() {
+        out.push_str(" ORDER BY ")
+        write_order_by_list(mut out, f.order_by.view_of())
+    }
+    out.push_byte(')')
+    if f.filter is .Some(flt) {
+        out.push_str(" FILTER (WHERE ")
+        write_expr(mut out, flt.view())
+        out.push_byte(')')
+    }
+    if f.over is .Some(ov) {
+        out.push_str(" OVER ")
+        match ov {
+            .NamedWindow(w) => write_ident(mut out, w),
+            .WindowSpec(spec) => write_window_spec(mut out, spec),
+        }
+    }
+}
+
+priv fn write_expr(mut out: std.bytes.Bytes, e: Expr) {
+    match e {
+        .Identifier(id) => write_ident(mut out, id),
+        .CompoundIdentifier(parts) => {
+            for i in 0u64..parts.len() {
+                if i > 0u64 { out.push_byte('.') }
+                write_ident(mut out, parts[i])
+            }
+        },
+        .Value(v) => write_value(mut out, v),
+        .UnaryOp { op, expr } => {
+            write_unary_op(mut out, op)
+            write_expr(mut out, expr.view())
+        },
+        .BinaryOp { left, op, right } => {
+            write_expr(mut out, left.view())
+            out.push_byte(' ')
+            write_binary_op(mut out, op)
+            out.push_byte(' ')
+            write_expr(mut out, right.view())
+        },
+        .IsNull(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS NULL")
+        },
+        .IsNotNull(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS NOT NULL")
+        },
+        .IsTrue(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS TRUE")
+        },
+        .IsNotTrue(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS NOT TRUE")
+        },
+        .IsFalse(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS FALSE")
+        },
+        .IsNotFalse(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS NOT FALSE")
+        },
+        .IsUnknown(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS UNKNOWN")
+        },
+        .IsNotUnknown(inner) => {
+            write_expr(mut out, inner.view())
+            out.push_str(" IS NOT UNKNOWN")
+        },
+        .IsDistinctFrom { left, right } => {
+            write_expr(mut out, left.view())
+            out.push_str(" IS DISTINCT FROM ")
+            write_expr(mut out, right.view())
+        },
+        .IsNotDistinctFrom { left, right } => {
+            write_expr(mut out, left.view())
+            out.push_str(" IS NOT DISTINCT FROM ")
+            write_expr(mut out, right.view())
+        },
+        .InList { expr, list, negated } => {
+            write_expr(mut out, expr.view())
+            if negated { out.push_str(" NOT IN (") } else { out.push_str(" IN (") }
+            for i in 0u64..list.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_expr(mut out, list[i])
+            }
+            out.push_byte(')')
+        },
+        .InSubquery { expr, subquery, negated } => {
+            write_expr(mut out, expr.view())
+            if negated { out.push_str(" NOT IN (") } else { out.push_str(" IN (") }
+            write_query(mut out, subquery.view())
+            out.push_byte(')')
+        },
+        .Between { expr, negated, low, high } => {
+            write_expr(mut out, expr.view())
+            if negated { out.push_str(" NOT BETWEEN ") } else { out.push_str(" BETWEEN ") }
+            write_expr(mut out, low.view())
+            out.push_str(" AND ")
+            write_expr(mut out, high.view())
+        },
+        .Like { negated, expr, pattern, escape_char } => {
+            write_expr(mut out, expr.view())
+            if negated { out.push_str(" NOT LIKE ") } else { out.push_str(" LIKE ") }
+            write_expr(mut out, pattern.view())
+            if escape_char is .Some(esc) {
+                out.push_str(" ESCAPE ")
+                write_escaped_single_quoted(mut out, esc)
+            }
+        },
+        .ILike { negated, expr, pattern, escape_char } => {
+            write_expr(mut out, expr.view())
+            if negated { out.push_str(" NOT ILIKE ") } else { out.push_str(" ILIKE ") }
+            write_expr(mut out, pattern.view())
+            if escape_char is .Some(esc) {
+                out.push_str(" ESCAPE ")
+                write_escaped_single_quoted(mut out, esc)
+            }
+        },
+        .SimilarTo { negated, expr, pattern, escape_char } => {
+            write_expr(mut out, expr.view())
+            if negated { out.push_str(" NOT SIMILAR TO ") } else { out.push_str(" SIMILAR TO ") }
+            write_expr(mut out, pattern.view())
+            if escape_char is .Some(esc) {
+                out.push_str(" ESCAPE ")
+                write_escaped_single_quoted(mut out, esc)
+            }
+        },
+        .AnyOp { left, op, right, is_some } => {
+            write_expr(mut out, left.view())
+            out.push_byte(' ')
+            write_binary_op(mut out, op)
+            if is_some { out.push_str(" SOME(") } else { out.push_str(" ANY(") }
+            if right.view() is .Subquery(q) {
+                write_query(mut out, q.view())
+            } else {
+                write_expr(mut out, right.view())
+            }
+            out.push_byte(')')
+        },
+        .AllOp { left, op, right } => {
+            write_expr(mut out, left.view())
+            out.push_byte(' ')
+            write_binary_op(mut out, op)
+            out.push_str(" ALL(")
+            if right.view() is .Subquery(q) {
+                write_query(mut out, q.view())
+            } else {
+                write_expr(mut out, right.view())
+            }
+            out.push_byte(')')
+        },
+        .Exists { subquery, negated } => {
+            if negated { out.push_str("NOT EXISTS (") } else { out.push_str("EXISTS (") }
+            write_query(mut out, subquery.view())
+            out.push_byte(')')
+        },
+        .Subquery(q) => {
+            out.push_byte('(')
+            write_query(mut out, q.view())
+            out.push_byte(')')
+        },
+        .Nested(inner) => {
+            out.push_byte('(')
+            write_expr(mut out, inner.view())
+            out.push_byte(')')
+        },
+        .Tuple(elems) => {
+            out.push_byte('(')
+            for i in 0u64..elems.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_expr(mut out, elems[i])
+            }
+            out.push_byte(')')
+        },
+        .Array(elems) => {
+            out.push_str("ARRAY[")
+            for i in 0u64..elems.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_expr(mut out, elems[i])
+            }
+            out.push_byte(']')
+        },
+        .ArraySubquery(q) => {
+            out.push_str("ARRAY(")
+            write_query(mut out, q.view())
+            out.push_byte(')')
+        },
+        .Subscript { expr, index } => {
+            write_expr(mut out, expr.view())
+            out.push_byte('[')
+            write_expr(mut out, index.view())
+            out.push_byte(']')
+        },
+        .Cast { expr, data_type, pg_style } => {
+            if pg_style {
+                write_expr(mut out, expr.view())
+                out.push_str("::")
+                write_data_type(mut out, data_type)
+            } else {
+                out.push_str("CAST(")
+                write_expr(mut out, expr.view())
+                out.push_str(" AS ")
+                write_data_type(mut out, data_type)
+                out.push_byte(')')
+            }
+        },
+        .Case { operand, conditions, results, else_result } => {
+            out.push_str("CASE")
+            if operand is .Some(op) {
+                out.push_byte(' ')
+                write_expr(mut out, op.view())
+            }
+            for i in 0u64..conditions.len() {
+                out.push_str(" WHEN ")
+                write_expr(mut out, conditions[i])
+                out.push_str(" THEN ")
+                if i < results.len() {
+                    write_expr(mut out, results[i])
+                }
+            }
+            if else_result is .Some(er) {
+                out.push_str(" ELSE ")
+                write_expr(mut out, er.view())
+            }
+            out.push_str(" END")
+        },
+        .Function(f) => write_function_call(mut out, f),
+        .Extract { field, expr } => {
+            out.push_str("EXTRACT(")
+            write_datetime_field(mut out, field)
+            out.push_str(" FROM ")
+            write_expr(mut out, expr.view())
+            out.push_byte(')')
+        },
+        .Interval { value, leading_field } => {
+            out.push_str("INTERVAL ")
+            write_expr(mut out, value.view())
+            if leading_field is .Some(lf) {
+                out.push_byte(' ')
+                write_datetime_field(mut out, lf)
+            }
+        },
+        .Trim { expr, trim_where, trim_what } => {
+            out.push_str("TRIM(")
+            if trim_where is .Some(tw) {
+                match tw {
+                    .Both => out.push_str("BOTH "),
+                    .Leading => out.push_str("LEADING "),
+                    .Trailing => out.push_str("TRAILING "),
+                }
+            }
+            if trim_what is .Some(what) {
+                write_expr(mut out, what.view())
+                out.push_str(" FROM ")
+            } else if trim_where is .Some(_) {
+                out.push_str("FROM ")
+            }
+            write_expr(mut out, expr.view())
+            out.push_byte(')')
+        },
+        .Substring { expr, substring_from, substring_for } => {
+            out.push_str("SUBSTRING(")
+            write_expr(mut out, expr.view())
+            if substring_from is .Some(sf) {
+                out.push_str(" FROM ")
+                write_expr(mut out, sf.view())
+            }
+            if substring_for is .Some(sfor) {
+                out.push_str(" FOR ")
+                write_expr(mut out, sfor.view())
+            }
+            out.push_byte(')')
+        },
+        .Position { expr, in_expr } => {
+            out.push_str("POSITION(")
+            write_expr(mut out, expr.view())
+            out.push_str(" IN ")
+            write_expr(mut out, in_expr.view())
+            out.push_byte(')')
+        },
+        .Collate { expr, collation } => {
+            write_expr(mut out, expr.view())
+            out.push_str(" COLLATE ")
+            write_object_name(mut out, collation)
+        },
+        .AtTimeZone { timestamp, time_zone } => {
+            write_expr(mut out, timestamp.view())
+            out.push_str(" AT TIME ZONE ")
+            write_expr(mut out, time_zone.view())
+        },
+        .TypedString { data_type, value } => {
+            write_data_type(mut out, data_type)
+            out.push_byte(' ')
+            write_escaped_single_quoted(mut out, value)
+        },
+    }
+}
+
+priv fn write_table_alias(mut out: std.bytes.Bytes, alias: TableAlias) {
+    out.push_str(" AS ")
+    write_ident(mut out, alias.name)
+    if !alias.columns.is_empty() {
+        out.push_str(" (")
+        write_ident_list(mut out, alias.columns.view_of())
+        out.push_byte(')')
+    }
+}
+
+priv fn write_select_item(mut out: std.bytes.Bytes, item: SelectItem) {
+    match item {
+        .UnnamedExpr(e) => write_expr(mut out, e),
+        .ExprWithAlias { expr, alias } => {
+            write_expr(mut out, expr)
+            out.push_str(" AS ")
+            write_ident(mut out, alias)
+        },
+        .QualifiedWildcard(name) => {
+            write_object_name(mut out, name)
+            out.push_str(".*")
+        },
+        .Wildcard => out.push_byte('*'),
+    }
+}
+
+priv fn write_select_items(mut out: std.bytes.Bytes, items: [SelectItem]) {
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        write_select_item(mut out, items[i])
+    }
+}
+
+priv fn write_join_constraint(mut out: std.bytes.Bytes, c: JoinConstraint) {
+    match c {
+        .On(e) => {
+            out.push_str(" ON ")
+            write_expr(mut out, e)
+        },
+        .Using(cols) => {
+            out.push_str(" USING (")
+            write_ident_list(mut out, cols.view_of())
+            out.push_byte(')')
+        },
+        .None => {},
+    }
+}
+
+priv fn write_table_factor(mut out: std.bytes.Bytes, tf: TableFactor) {
+    match tf {
+        .Table { name, alias } => {
+            write_object_name(mut out, name)
+            if alias is .Some(a) {
+                write_table_alias(mut out, a)
+            }
+        },
+        .Derived { lateral, subquery, alias } => {
+            if lateral { out.push_str("LATERAL ") }
+            out.push_byte('(')
+            write_query(mut out, subquery.view())
+            out.push_byte(')')
+            if alias is .Some(a) {
+                write_table_alias(mut out, a)
+            }
+        },
+        .NestedJoin(twj) => {
+            out.push_byte('(')
+            write_table_with_joins(mut out, twj.view())
+            out.push_byte(')')
+        },
+    }
+}
+
+priv fn write_table_with_joins(mut out: std.bytes.Bytes, twj: TableWithJoins) {
+    write_table_factor(mut out, twj.relation)
+    for i in 0u64..twj.joins.len() {
+        let j: view Join = twj.joins[i]
+        match j.join_operator {
+            .Join(c) => {
+                out.push_str(" JOIN ")
+                write_table_factor(mut out, j.relation)
+                write_join_constraint(mut out, c)
+            },
+            .Inner(c) => {
+                out.push_str(" INNER JOIN ")
+                write_table_factor(mut out, j.relation)
+                write_join_constraint(mut out, c)
+            },
+            .LeftOuter(c) => {
+                out.push_str(" LEFT JOIN ")
+                write_table_factor(mut out, j.relation)
+                write_join_constraint(mut out, c)
+            },
+            .RightOuter(c) => {
+                out.push_str(" RIGHT JOIN ")
+                write_table_factor(mut out, j.relation)
+                write_join_constraint(mut out, c)
+            },
+            .FullOuter(c) => {
+                out.push_str(" FULL JOIN ")
+                write_table_factor(mut out, j.relation)
+                write_join_constraint(mut out, c)
+            },
+            .CrossJoin => {
+                out.push_str(" CROSS JOIN ")
+                write_table_factor(mut out, j.relation)
+            },
+            .NaturalInner => {
+                out.push_str(" NATURAL JOIN ")
+                write_table_factor(mut out, j.relation)
+            },
+            .NaturalLeftOuter => {
+                out.push_str(" NATURAL LEFT JOIN ")
+                write_table_factor(mut out, j.relation)
+            },
+            .NaturalRightOuter => {
+                out.push_str(" NATURAL RIGHT JOIN ")
+                write_table_factor(mut out, j.relation)
+            },
+            .NaturalFullOuter => {
+                out.push_str(" NATURAL FULL JOIN ")
+                write_table_factor(mut out, j.relation)
+            },
+        }
+    }
+}
+
+priv fn write_from_list(mut out: std.bytes.Bytes, from: [TableWithJoins]) {
+    for i in 0u64..from.len() {
+        if i > 0u64 { out.push_str(", ") }
+        write_table_with_joins(mut out, from[i])
+    }
+}
+
+priv fn write_select(mut out: std.bytes.Bytes, s: Select) {
+    out.push_str("SELECT ")
+    if s.distinct is .Some(d) {
+        match d {
+            .Distinct => out.push_str("DISTINCT "),
+            .On(exprs) => {
+                out.push_str("DISTINCT ON (")
+                for i in 0u64..exprs.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    write_expr(mut out, exprs[i])
+                }
+                out.push_str(") ")
+            },
+        }
+    }
+    write_select_items(mut out, s.projection.view_of())
+    if !s.from.is_empty() {
+        out.push_str(" FROM ")
+        write_from_list(mut out, s.from.view_of())
+    }
+    if s.selection is .Some(w) {
+        out.push_str(" WHERE ")
+        write_expr(mut out, w)
+    }
+    match s.group_by {
+        .All => out.push_str(" GROUP BY ALL"),
+        .Expressions(exprs) => {
+            if !exprs.is_empty() {
+                out.push_str(" GROUP BY ")
+                for i in 0u64..exprs.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    write_expr(mut out, exprs[i])
+                }
+            }
+        },
+    }
+    if s.having is .Some(h) {
+        out.push_str(" HAVING ")
+        write_expr(mut out, h)
+    }
+    if !s.named_window.is_empty() {
+        out.push_str(" WINDOW ")
+        for i in 0u64..s.named_window.len() {
+            if i > 0u64 { out.push_str(", ") }
+            write_ident(mut out, s.named_window[i].name)
+            out.push_str(" AS ")
+            write_window_spec(mut out, s.named_window[i].spec)
+        }
+    }
+    if s.qualify is .Some(q) {
+        out.push_str(" QUALIFY ")
+        write_expr(mut out, q)
+    }
+}
+
+priv fn write_set_expr(mut out: std.bytes.Bytes, body: SetExpr) {
+    match body {
+        .Select(sel) => write_select(mut out, sel.view()),
+        .Query(q) => {
+            out.push_byte('(')
+            write_query(mut out, q.view())
+            out.push_byte(')')
+        },
+        .SetOperation { op, set_quantifier, left, right } => {
+            write_set_expr(mut out, left.view())
+            match op {
+                .Union => out.push_str(" UNION"),
+                .Except => out.push_str(" EXCEPT"),
+                .Intersect => out.push_str(" INTERSECT"),
+            }
+            match set_quantifier {
+                .None => out.push_byte(' '),
+                .All => out.push_str(" ALL "),
+                .Distinct => out.push_str(" DISTINCT "),
+            }
+            write_set_expr(mut out, right.view())
+        },
+        .Values(rows) => {
+            out.push_str("VALUES ")
+            for i in 0u64..rows.len() {
+                if i > 0u64 { out.push_str(", ") }
+                out.push_byte('(')
+                for j in 0u64..rows[i].len() {
+                    if j > 0u64 { out.push_str(", ") }
+                    write_expr(mut out, rows[i][j])
+                }
+                out.push_byte(')')
+            }
+        },
+    }
+}
+
+priv fn write_with(mut out: std.bytes.Bytes, w: With) {
+    if w.recursive { out.push_str("WITH RECURSIVE ") } else { out.push_str("WITH ") }
+    for i in 0u64..w.cte_tables.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let cte: view Cte = w.cte_tables[i]
+        write_ident(mut out, cte.alias.name)
+        if !cte.alias.columns.is_empty() {
+            out.push_str(" (")
+            write_ident_list(mut out, cte.alias.columns.view_of())
+            out.push_byte(')')
+        }
+        out.push_str(" AS ")
+        if cte.materialized is .Some(m) {
+            if m { out.push_str("MATERIALIZED ") } else { out.push_str("NOT MATERIALIZED ") }
+        }
+        out.push_byte('(')
+        write_query(mut out, cte.query.view())
+        out.push_byte(')')
+    }
+    out.push_byte(' ')
+}
+
+priv fn write_query(mut out: std.bytes.Bytes, q: Query) {
+    if q.with is .Some(w) {
+        write_with(mut out, w)
+    }
+    write_set_expr(mut out, q.body.view())
+    if !q.order_by.is_empty() {
+        out.push_str(" ORDER BY ")
+        write_order_by_list(mut out, q.order_by.view_of())
+    }
+    if q.limit is .Some(lim) {
+        out.push_str(" LIMIT ")
+        write_expr(mut out, lim)
+    }
+    if q.offset is .Some(off) {
+        out.push_str(" OFFSET ")
+        write_expr(mut out, off)
+    }
+    for i in 0u64..q.locks.len() {
+        let lk: view LockClause = q.locks[i]
+        match lk.lock_type {
+            .Update => out.push_str(" FOR UPDATE"),
+            .Share => out.push_str(" FOR SHARE"),
+        }
+        if lk.of is .Some(tbl) {
+            out.push_str(" OF ")
+            write_object_name(mut out, tbl)
+        }
+        if lk.nonblock is .Some(nb) {
+            match nb {
+                .Nowait => out.push_str(" NOWAIT"),
+                .SkipLocked => out.push_str(" SKIP LOCKED"),
+            }
+        }
+    }
+}
+
+priv fn write_assignments(mut out: std.bytes.Bytes, items: [Assignment]) {
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        write_object_name(mut out, items[i].target)
+        out.push_str(" = ")
+        write_expr(mut out, items[i].value)
+    }
+}
+
+priv fn write_referential_action(mut out: std.bytes.Bytes, a: ReferentialAction) {
+    match a {
+        .Restrict => out.push_str("RESTRICT"),
+        .Cascade => out.push_str("CASCADE"),
+        .SetNull => out.push_str("SET NULL"),
+        .NoAction => out.push_str("NO ACTION"),
+        .SetDefault => out.push_str("SET DEFAULT"),
+    }
+}
+
+priv fn write_column_def(mut out: std.bytes.Bytes, col: ColumnDef) {
+    write_ident(mut out, col.name)
+    if !(col.data_type is .Unspecified) {
+        out.push_byte(' ')
+        write_data_type(mut out, col.data_type)
+    }
+    for i in 0u64..col.options.len() {
+        out.push_byte(' ')
+        let opt_def: view ColumnOptionDef = col.options[i]
+        if opt_def.name is .Some(cname) {
+            out.push_str("CONSTRAINT ")
+            write_ident(mut out, cname)
+            out.push_byte(' ')
+        }
+        match opt_def.option {
+            .Null => out.push_str("NULL"),
+            .NotNull => out.push_str("NOT NULL"),
+            .Default(e) => {
+                out.push_str("DEFAULT ")
+                write_expr(mut out, e)
+            },
+            .Unique { is_primary } => {
+                if is_primary { out.push_str("PRIMARY KEY") } else { out.push_str("UNIQUE") }
+            },
+            .ForeignKey { foreign_table, referred_columns, on_delete, on_update } => {
+                out.push_str("REFERENCES ")
+                write_object_name(mut out, foreign_table)
+                if !referred_columns.is_empty() {
+                    out.push_str(" (")
+                    write_ident_list(mut out, referred_columns.view_of())
+                    out.push_byte(')')
+                }
+                if on_delete is .Some(od) {
+                    out.push_str(" ON DELETE ")
+                    write_referential_action(mut out, od)
+                }
+                if on_update is .Some(ou) {
+                    out.push_str(" ON UPDATE ")
+                    write_referential_action(mut out, ou)
+                }
+            },
+            .Check(e) => {
+                out.push_str("CHECK (")
+                write_expr(mut out, e)
+                out.push_byte(')')
+            },
+            .AutoIncrement => out.push_str("AUTO_INCREMENT"),
+            .Autoincrement => out.push_str("AUTOINCREMENT"),
+            .Generated { always, expr, stored } => {
+                if always { out.push_str("GENERATED ALWAYS AS (") } else { out.push_str("GENERATED BY DEFAULT AS (") }
+                write_expr(mut out, expr)
+                if stored { out.push_str(") STORED") } else { out.push_str(") VIRTUAL") }
+            },
+            .Identity { always } => {
+                if always { out.push_str("GENERATED ALWAYS AS IDENTITY") } else { out.push_str("GENERATED BY DEFAULT AS IDENTITY") }
+            },
+            .Collate(coll) => {
+                out.push_str("COLLATE ")
+                write_object_name(mut out, coll)
+            },
+        }
+    }
+}
+
+priv fn write_table_constraint(mut out: std.bytes.Bytes, tc: TableConstraint) {
+    match tc {
+        .Unique { name, columns, is_primary } => {
+            if name is .Some(n) {
+                out.push_str("CONSTRAINT ")
+                write_ident(mut out, n)
+                out.push_byte(' ')
+            }
+            if is_primary { out.push_str("PRIMARY KEY (") } else { out.push_str("UNIQUE (") }
+            write_ident_list(mut out, columns.view_of())
+            out.push_byte(')')
+        },
+        .ForeignKey { name, columns, foreign_table, referred_columns, on_delete, on_update } => {
+            if name is .Some(n) {
+                out.push_str("CONSTRAINT ")
+                write_ident(mut out, n)
+                out.push_byte(' ')
+            }
+            out.push_str("FOREIGN KEY (")
+            write_ident_list(mut out, columns.view_of())
+            out.push_str(") REFERENCES ")
+            write_object_name(mut out, foreign_table)
+            if !referred_columns.is_empty() {
+                out.push_str(" (")
+                write_ident_list(mut out, referred_columns.view_of())
+                out.push_byte(')')
+            }
+            if on_delete is .Some(od) {
+                out.push_str(" ON DELETE ")
+                write_referential_action(mut out, od)
+            }
+            if on_update is .Some(ou) {
+                out.push_str(" ON UPDATE ")
+                write_referential_action(mut out, ou)
+            }
+        },
+        .Check { name, expr } => {
+            if name is .Some(n) {
+                out.push_str("CONSTRAINT ")
+                write_ident(mut out, n)
+                out.push_byte(' ')
+            }
+            out.push_str("CHECK (")
+            write_expr(mut out, expr)
+            out.push_byte(')')
+        },
+    }
+}
+
+priv fn write_insert(mut out: std.bytes.Bytes, ins: InsertStmt) {
+    if ins.with is .Some(w) {
+        write_with(mut out, w)
+    }
+    out.push_str("INSERT")
+    if ins.or_action is .Some(act) {
+        match act {
+            .Rollback => out.push_str(" OR ROLLBACK"),
+            .Abort => out.push_str(" OR ABORT"),
+            .Fail => out.push_str(" OR FAIL"),
+            .Ignore => out.push_str(" OR IGNORE"),
+            .Replace => out.push_str(" OR REPLACE"),
+        }
+    }
+    if ins.ignore {
+        out.push_str(" IGNORE")
+    }
+    if ins.into {
+        out.push_str(" INTO ")
+    } else {
+        out.push_byte(' ')
+    }
+    write_object_name(mut out, ins.table_name)
+    if ins.table_alias is .Some(al) {
+        out.push_str(" AS ")
+        write_ident(mut out, al)
+    }
+    if !ins.columns.is_empty() {
+        out.push_str(" (")
+        write_ident_list(mut out, ins.columns.view_of())
+        out.push_byte(')')
+    }
+    out.push_byte(' ')
+    match ins.source {
+        .DefaultValues => out.push_str("DEFAULT VALUES"),
+        .Query(q) => write_query(mut out, q.view()),
+    }
+    if ins.on is .Some(on_clause) {
+        match on_clause {
+            .OnConflict { target, target_where, action } => {
+                out.push_str(" ON CONFLICT")
+                if target is .Some(t) {
+                    match t {
+                        .Columns(cols) => {
+                            out.push_str(" (")
+                            write_ident_list(mut out, cols.view_of())
+                            out.push_byte(')')
+                        },
+                        .OnConstraint(cname) => {
+                            out.push_str(" ON CONSTRAINT ")
+                            write_ident(mut out, cname)
+                        },
+                    }
+                }
+                if target_where is .Some(tw) {
+                    out.push_str(" WHERE ")
+                    write_expr(mut out, tw)
+                }
+                match action {
+                    .DoNothing => out.push_str(" DO NOTHING"),
+                    .DoUpdate { assignments, selection } => {
+                        out.push_str(" DO UPDATE SET ")
+                        write_assignments(mut out, assignments.view_of())
+                        if selection is .Some(w) {
+                            out.push_str(" WHERE ")
+                            write_expr(mut out, w)
+                        }
+                    },
+                }
+            },
+            .OnDuplicateKeyUpdate(assignments) => {
+                out.push_str(" ON DUPLICATE KEY UPDATE ")
+                write_assignments(mut out, assignments.view_of())
+            },
+        }
+    }
+    if !ins.returning.is_empty() {
+        out.push_str(" RETURNING ")
+        write_select_items(mut out, ins.returning.view_of())
+    }
+}
+
+priv fn write_update(mut out: std.bytes.Bytes, upd: UpdateStmt) {
+    if upd.with is .Some(w) {
+        write_with(mut out, w)
+    }
+    out.push_str("UPDATE ")
+    write_table_with_joins(mut out, upd.table)
+    out.push_str(" SET ")
+    write_assignments(mut out, upd.assignments.view_of())
+    if !upd.from.is_empty() {
+        out.push_str(" FROM ")
+        write_from_list(mut out, upd.from.view_of())
+    }
+    if upd.selection is .Some(w) {
+        out.push_str(" WHERE ")
+        write_expr(mut out, w)
+    }
+    if !upd.order_by.is_empty() {
+        out.push_str(" ORDER BY ")
+        write_order_by_list(mut out, upd.order_by.view_of())
+    }
+    if upd.limit is .Some(lim) {
+        out.push_str(" LIMIT ")
+        write_expr(mut out, lim)
+    }
+    if !upd.returning.is_empty() {
+        out.push_str(" RETURNING ")
+        write_select_items(mut out, upd.returning.view_of())
+    }
+}
+
+priv fn write_delete(mut out: std.bytes.Bytes, del: DeleteStmt) {
+    if del.with is .Some(w) {
+        write_with(mut out, w)
+    }
+    out.push_str("DELETE FROM ")
+    write_from_list(mut out, del.from.view_of())
+    if !del.using.is_empty() {
+        out.push_str(" USING ")
+        write_from_list(mut out, del.using.view_of())
+    }
+    if del.selection is .Some(w) {
+        out.push_str(" WHERE ")
+        write_expr(mut out, w)
+    }
+    if !del.order_by.is_empty() {
+        out.push_str(" ORDER BY ")
+        write_order_by_list(mut out, del.order_by.view_of())
+    }
+    if del.limit is .Some(lim) {
+        out.push_str(" LIMIT ")
+        write_expr(mut out, lim)
+    }
+    if !del.returning.is_empty() {
+        out.push_str(" RETURNING ")
+        write_select_items(mut out, del.returning.view_of())
+    }
+}
+
+priv fn write_statement(mut out: std.bytes.Bytes, stmt: Statement) {
+    match stmt {
+        .Query(q) => write_query(mut out, q.view()),
+        .Insert(ins) => write_insert(mut out, ins),
+        .Update(upd) => write_update(mut out, upd),
+        .Delete(del) => write_delete(mut out, del),
+        .CreateTable(ct) => {
+            out.push_str("CREATE ")
+            if ct.temporary { out.push_str("TEMPORARY ") }
+            out.push_str("TABLE ")
+            if ct.if_not_exists { out.push_str("IF NOT EXISTS ") }
+            write_object_name(mut out, ct.name)
+            if !ct.columns.is_empty() || !ct.constraints.is_empty() || ct.query is .None {
+                out.push_str(" (")
+                let first: bool = true
+                for i in 0u64..ct.columns.len() {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    write_column_def(mut out, ct.columns[i])
+                }
+                for i in 0u64..ct.constraints.len() {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    write_table_constraint(mut out, ct.constraints[i])
+                }
+                out.push_byte(')')
+            }
+            if ct.query is .Some(q) {
+                out.push_str(" AS ")
+                write_query(mut out, q.view())
+            }
+        },
+        .CreateIndex(ci) => {
+            out.push_str("CREATE ")
+            if ci.unique { out.push_str("UNIQUE ") }
+            out.push_str("INDEX ")
+            if ci.concurrently { out.push_str("CONCURRENTLY ") }
+            if ci.if_not_exists { out.push_str("IF NOT EXISTS ") }
+            if ci.name is .Some(n) {
+                write_object_name(mut out, n)
+                out.push_byte(' ')
+            }
+            out.push_str("ON ")
+            write_object_name(mut out, ci.table_name)
+            if ci.using is .Some(u) {
+                out.push_str(" USING ")
+                write_ident(mut out, u)
+            }
+            out.push_str(" (")
+            write_order_by_list(mut out, ci.columns.view_of())
+            out.push_byte(')')
+            if ci.predicate is .Some(pred) {
+                out.push_str(" WHERE ")
+                write_expr(mut out, pred)
+            }
+        },
+        .AlterTable(at) => {
+            out.push_str("ALTER TABLE ")
+            if at.if_exists { out.push_str("IF EXISTS ") }
+            write_object_name(mut out, at.name)
+            out.push_byte(' ')
+            for i in 0u64..at.operations.len() {
+                if i > 0u64 { out.push_str(", ") }
+                match at.operations[i] {
+                    .AddColumn { if_not_exists, column_def } => {
+                        out.push_str("ADD COLUMN ")
+                        if if_not_exists { out.push_str("IF NOT EXISTS ") }
+                        write_column_def(mut out, column_def)
+                    },
+                    .AddConstraint(tc) => {
+                        out.push_str("ADD ")
+                        write_table_constraint(mut out, tc)
+                    },
+                    .DropColumn { column_name, if_exists, cascade } => {
+                        out.push_str("DROP COLUMN ")
+                        if if_exists { out.push_str("IF EXISTS ") }
+                        write_ident(mut out, column_name)
+                        if cascade { out.push_str(" CASCADE") }
+                    },
+                    .DropConstraint { name, if_exists, cascade } => {
+                        out.push_str("DROP CONSTRAINT ")
+                        if if_exists { out.push_str("IF EXISTS ") }
+                        write_ident(mut out, name)
+                        if cascade { out.push_str(" CASCADE") }
+                    },
+                    .RenameColumn { old_column_name, new_column_name } => {
+                        out.push_str("RENAME COLUMN ")
+                        write_ident(mut out, old_column_name)
+                        out.push_str(" TO ")
+                        write_ident(mut out, new_column_name)
+                    },
+                    .RenameTable { table_name } => {
+                        out.push_str("RENAME TO ")
+                        write_object_name(mut out, table_name)
+                    },
+                }
+            }
+        },
+        .Drop(dr) => {
+            out.push_str("DROP ")
+            match dr.object_type {
+                .Table => out.push_str("TABLE "),
+                .View => out.push_str("VIEW "),
+                .MaterializedView => out.push_str("MATERIALIZED VIEW "),
+                .Index => out.push_str("INDEX "),
+            }
+            if dr.concurrently { out.push_str("CONCURRENTLY ") }
+            if dr.if_exists { out.push_str("IF EXISTS ") }
+            for i in 0u64..dr.names.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_object_name(mut out, dr.names[i])
+            }
+            if dr.cascade { out.push_str(" CASCADE") }
+            if dr.restrict { out.push_str(" RESTRICT") }
+        },
+        .CreateView(cv) => {
+            out.push_str("CREATE ")
+            if cv.or_replace { out.push_str("OR REPLACE ") }
+            if cv.temporary { out.push_str("TEMPORARY ") }
+            if cv.materialized { out.push_str("MATERIALIZED ") }
+            out.push_str("VIEW ")
+            if cv.if_not_exists { out.push_str("IF NOT EXISTS ") }
+            write_object_name(mut out, cv.name)
+            if !cv.columns.is_empty() {
+                out.push_str(" (")
+                write_ident_list(mut out, cv.columns.view_of())
+                out.push_byte(')')
+            }
+            out.push_str(" AS ")
+            write_query(mut out, cv.query.view())
+        },
+        .StartTransaction(st) => {
+            match st.kind {
+                .Begin => {
+                    out.push_str("BEGIN")
+                    if st.modifier is .Some(m) {
+                        match m {
+                            .Deferred => out.push_str(" DEFERRED"),
+                            .Immediate => out.push_str(" IMMEDIATE"),
+                            .Exclusive => out.push_str(" EXCLUSIVE"),
+                        }
+                    }
+                },
+                .StartTransaction => out.push_str("START TRANSACTION"),
+            }
+            for i in 0u64..st.modes.len() {
+                if i == 0u64 { out.push_byte(' ') } else { out.push_str(", ") }
+                match st.modes[i] {
+                    .ReadOnly => out.push_str("READ ONLY"),
+                    .ReadWrite => out.push_str("READ WRITE"),
+                    .IsolationLevel(lvl) => {
+                        out.push_str("ISOLATION LEVEL ")
+                        match lvl {
+                            .ReadUncommitted => out.push_str("READ UNCOMMITTED"),
+                            .ReadCommitted => out.push_str("READ COMMITTED"),
+                            .RepeatableRead => out.push_str("REPEATABLE READ"),
+                            .Serializable => out.push_str("SERIALIZABLE"),
+                        }
+                    },
+                }
+            }
+        },
+        .Commit(c) => {
+            out.push_str("COMMIT")
+            if c.chain { out.push_str(" AND CHAIN") }
+        },
+        .Rollback(rb) => {
+            out.push_str("ROLLBACK")
+            if rb.savepoint is .Some(sp) {
+                out.push_str(" TO SAVEPOINT ")
+                write_ident(mut out, sp)
+            }
+            if rb.chain { out.push_str(" AND CHAIN") }
+        },
+        .Savepoint { name } => {
+            out.push_str("SAVEPOINT ")
+            write_ident(mut out, name)
+        },
+        .ReleaseSavepoint { name } => {
+            out.push_str("RELEASE SAVEPOINT ")
+            write_ident(mut out, name)
+        },
+        .Explain(ex) => {
+            out.push_str("EXPLAIN ")
+            if ex.query_plan {
+                out.push_str("QUERY PLAN ")
+            } else {
+                if ex.analyze { out.push_str("ANALYZE ") }
+                if ex.verbose { out.push_str("VERBOSE ") }
+                if ex.format is .Some(fmt) {
+                    out.push_str("FORMAT ")
+                    write_ident(mut out, fmt)
+                    out.push_byte(' ')
+                }
+            }
+            write_statement(mut out, ex.statement.view())
+        },
+    }
+}
+
+/// Format an `Ident` back to SQL.
+pub fn Ident.to_sql(id: Ident) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_ident(mut out, id)
+    out.to_str() ?? ""
+}
+
+/// Format an `ObjectName` back to SQL.
+pub fn ObjectName.to_sql(name: ObjectName) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_object_name(mut out, name)
+    out.to_str() ?? ""
+}
+
+/// Format a `DataType` back to SQL.
+pub fn DataType.to_sql(dt: DataType) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_data_type(mut out, dt)
+    out.to_str() ?? ""
+}
+
+/// Format an `Expr` back to canonical SQL.
+pub fn Expr.to_sql(e: Expr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_expr(mut out, e)
+    out.to_str() ?? ""
+}
+
+/// Format a `Query` back to canonical SQL.
+pub fn Query.to_sql(q: Query) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_query(mut out, q)
+    out.to_str() ?? ""
+}
+
+/// Format a `Statement` back to canonical SQL.
+pub fn Statement.to_sql(stmt: Statement) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_statement(mut out, stmt)
+    out.to_str() ?? ""
+}
+
+/// Format a slice of statements separated by `;\n`.
+pub fn format_statements(stmts: [Statement]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..stmts.len() {
+        if i > 0u64 { out.push_str(";\n") }
+        write_statement(mut out, stmts[i])
+    }
+    out.to_str() ?? ""
+}

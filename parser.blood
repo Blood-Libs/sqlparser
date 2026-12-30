@@ -1,0 +1,501 @@
+/// Core SQL parser state, token navigation, recursion guard, identifier/type parsing,
+/// and top-level statement dispatch.
+namespace sqlparser
+
+/// Maximum allowed nesting depth for expressions, subqueries, and statements.
+pub const MAX_RECURSION_DEPTH: u64 = 128u64
+
+/// Stateful multi-dialect SQL parser over a tokenized stream.
+pub struct Parser {
+    pub dialect: Dialect
+    pub tokens: Vec<TokenWithSpan>
+    pub pos: u64
+    pub depth: u64
+}
+
+/// Create a new parser from `dialect` and pre-tokenized `tokens`.
+pub fn Parser.new(dialect: Dialect, move tokens: Vec<TokenWithSpan>) -> Parser {
+    Parser { dialect, tokens: move tokens, pos: 0u64, depth: 0u64 }
+}
+
+/// Tokenize `sql` under `dialect` and return a ready `Parser`.
+pub fn Parser.from_sql(dialect: Dialect, sql: str) -> Parser fails { Error } {
+    let toks: Vec<TokenWithSpan> = tokenize(dialect, sql)?
+    Parser.new(dialect, move toks)
+}
+
+priv fn p_enter(mut p: Parser) fails { Error } {
+    if p.depth >= MAX_RECURSION_DEPTH {
+        fail Error.recursion_limit(p.peek_span())
+    }
+    p.depth += 1u64
+}
+
+priv fn p_leave(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+/// Borrow the current lookahead token without advancing.
+pub fn Parser.peek_token(p: Parser) -> view Token {
+    let idx: u64 = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1u64 }
+    p.tokens[idx].token
+}
+
+/// Borrow the `n`-th lookahead token (`n = 0` is the current token).
+pub fn Parser.peek_nth_token(p: Parser, n: u64) -> view Token {
+    let target: u64 = p.pos + n
+    let idx: u64 = if target < p.tokens.len() { target } else { p.tokens.len() - 1u64 }
+    p.tokens[idx].token
+}
+
+/// Return the source span of the current lookahead token.
+pub fn Parser.peek_span(p: Parser) -> Span {
+    let idx: u64 = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1u64 }
+    p.tokens[idx].span
+}
+
+/// True when the parser has reached `Token.Eof`.
+pub fn Parser.is_eof(p: Parser) -> bool {
+    p.peek_token() is .Eof
+}
+
+/// Consume and return the current token with span.
+pub fn Parser.next_token(mut p: Parser) -> TokenWithSpan {
+    let idx: u64 = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1u64 }
+    let tw: TokenWithSpan = p.tokens[idx].clone()
+    if !(tw.token is .Eof) && p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+    tw
+}
+
+/// Step back one token if not already at position 0.
+pub fn Parser.prev_token(mut p: Parser) {
+    if p.pos > 0u64 {
+        p.pos -= 1u64
+    }
+}
+
+/// True when the current token is unquoted keyword `kw`.
+pub fn Parser.peek_keyword(p: Parser, kw: Keyword) -> bool {
+    if p.peek_token() is .Word(w) {
+        w.keyword == kw
+    } else {
+        false
+    }
+}
+
+/// True when the `n`-th lookahead token is unquoted keyword `kw`.
+pub fn Parser.peek_nth_keyword(p: Parser, n: u64, kw: Keyword) -> bool {
+    if p.peek_nth_token(n) is .Word(w) {
+        w.keyword == kw
+    } else {
+        false
+    }
+}
+
+/// Consume keyword `kw` if present and return `true`.
+pub fn Parser.parse_keyword(mut p: Parser, kw: Keyword) -> bool {
+    if p.peek_keyword(kw) {
+        let _ = p.next_token()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_parse_keywords2(mut p: Parser, kw1: Keyword, kw2: Keyword) -> bool {
+    if p.peek_keyword(kw1) && p.peek_nth_keyword(1u64, kw2) {
+        let _ = p.next_token()
+        let _ = p.next_token()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_parse_keywords3(mut p: Parser, kw1: Keyword, kw2: Keyword, kw3: Keyword) -> bool {
+    if p.peek_keyword(kw1) && p.peek_nth_keyword(1u64, kw2) && p.peek_nth_keyword(2u64, kw3) {
+        let _ = p.next_token()
+        let _ = p.next_token()
+        let _ = p.next_token()
+        true
+    } else {
+        false
+    }
+}
+
+/// Require keyword `kw` or fail with a parser error at the current span.
+pub fn Parser.expect_keyword(mut p: Parser, kw: Keyword) fails { Error } {
+    if !p.parse_keyword(kw) {
+        fail Error.parser("expected keyword $kw", p.peek_span())
+    }
+}
+
+/// Consume `expected` token if present and return `true`.
+pub fn Parser.consume_token(mut p: Parser, expected: Token) -> bool {
+    if p.peek_token() == expected {
+        let _ = p.next_token()
+        true
+    } else {
+        false
+    }
+}
+
+/// Require `expected` token or fail with a parser error at the current span.
+pub fn Parser.expect_token(mut p: Parser, expected: Token) fails { Error } {
+    if !p.consume_token(expected) {
+        fail Error.parser("expected $expected", p.peek_span())
+    }
+}
+
+/// Parse a single identifier (quoted or unquoted word).
+pub fn Parser.parse_identifier(mut p: Parser) -> Ident fails { Error } {
+    let tw: TokenWithSpan = p.next_token()
+    if tw.token is .Word(w) {
+        Ident { value: w.value, quote_style: w.quote_style }
+    } else {
+        fail Error.parser("expected identifier", tw.span)
+    }
+}
+
+/// Parse a possibly dot-qualified object name (`a`, `a.b`, `a.b.c`).
+pub fn Parser.parse_object_name(mut p: Parser) -> ObjectName fails { Error } {
+    let parts: Vec<Ident> = [p.parse_identifier()?]
+    while p.consume_token(.Period) {
+        parts.push(p.parse_identifier()?)
+    }
+    ObjectName { parts }
+}
+
+/// Parse a parenthesized comma-separated list of identifiers: `(a, b, c)`.
+pub fn Parser.parse_parenthesized_ident_list(mut p: Parser) -> Vec<Ident> fails { Error } {
+    p.expect_token(.LParen)?
+    let out: Vec<Ident> = []
+    if p.consume_token(.RParen) {
+        return out
+    }
+    while true {
+        out.push(p.parse_identifier()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    p.expect_token(.RParen)?
+    out
+}
+
+/// Parse an unsigned integer literal (for type lengths/precisions).
+priv fn Parser.parse_literal_u64(mut p: Parser) -> u64 fails { Error } {
+    let tw: TokenWithSpan = p.next_token()
+    if tw.token is .Number { value, .. } {
+        try {
+            std.num.parse_u64(value)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                fail Error.parser("expected integer literal", tw.span)
+            },
+        }
+    } else {
+        fail Error.parser("expected integer literal", tw.span)
+    }
+}
+
+priv fn Parser.parse_optional_length(mut p: Parser) -> Option<u64> fails { Error } {
+    if p.consume_token(.LParen) {
+        let n: u64 = p.parse_literal_u64()?
+        p.expect_token(.RParen)?
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.parse_optional_precision_scale(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Error } {
+    if p.consume_token(.LParen) {
+        let prec: u64 = p.parse_literal_u64()?
+        let scale: Option<u64> = if p.consume_token(.Comma) {
+            .Some(p.parse_literal_u64()?)
+        } else {
+            .None
+        }
+        p.expect_token(.RParen)?
+        (.Some(prec), scale)
+    } else {
+        (.None, .None)
+    }
+}
+
+priv fn Parser.parse_optional_tz(mut p: Parser) -> TimezoneInfo {
+    if p_parse_keywords3(mut p, .With, .Time, .Zone) {
+        .WithTimeZone
+    } else if p_parse_keywords3(mut p, .Without, .Time, .Zone) {
+        .WithoutTimeZone
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.parse_int_modifiers(mut p: Parser) -> (Option<u64>, bool) fails { Error } {
+    let len: Option<u64> = p.parse_optional_length()?
+    let unsigned: bool = p.parse_keyword(.Unsigned)
+    let _ = p.parse_keyword(.Signed)
+    let _ = p.parse_keyword(.Zerofill)
+    (len, unsigned)
+}
+
+/// Parse a SQL data type, including PostgreSQL array suffixes (`INT[]`, `TEXT[][]`).
+pub fn Parser.parse_data_type(mut p: Parser) -> DataType fails { Error } {
+    let tw: TokenWithSpan = p.next_token()
+    let Word { value, quote_style, keyword } = match tw.token {
+        .Word(w) => w,
+        _ => fail Error.parser("expected data type", tw.span),
+    }
+
+    let dt: DataType = if quote_style is .Some(_) {
+        let parts: Vec<Ident> = [Ident { value, quote_style }]
+        while p.consume_token(.Period) {
+            parts.push(p.parse_identifier()?)
+        }
+        .Custom { name: ObjectName { parts }, modifiers: [] }
+    } else {
+        match keyword {
+            .Char => .Char(p.parse_optional_length()?),
+            .Character => {
+                if p.parse_keyword(.Varying) {
+                    .Varchar(p.parse_optional_length()?)
+                } else {
+                    .Char(p.parse_optional_length()?)
+                }
+            },
+            .Varchar => .Varchar(p.parse_optional_length()?),
+            .Text => .Text,
+            .Tinyint => {
+                let (length, unsigned) = p.parse_int_modifiers()?
+                .TinyInt { length, unsigned }
+            },
+            .Smallint => {
+                let (length, unsigned) = p.parse_int_modifiers()?
+                .SmallInt { length, unsigned }
+            },
+            .Int => {
+                let (length, unsigned) = p.parse_int_modifiers()?
+                .Int { length, unsigned }
+            },
+            .Integer => {
+                let (length, unsigned) = p.parse_int_modifiers()?
+                .Integer { length, unsigned }
+            },
+            .Bigint => {
+                let (length, unsigned) = p.parse_int_modifiers()?
+                .BigInt { length, unsigned }
+            },
+            .Real => .Real,
+            .Float => .Float(p.parse_optional_length()?),
+            .Double => {
+                if p.parse_keyword(.Precision) {
+                    .DoublePrecision
+                } else {
+                    .Double
+                }
+            },
+            .Decimal | .Dec => {
+                let (precision, scale) = p.parse_optional_precision_scale()?
+                .Decimal { precision, scale }
+            },
+            .Numeric => {
+                let (precision, scale) = p.parse_optional_precision_scale()?
+                .Numeric { precision, scale }
+            },
+            .Boolean => .Boolean,
+            .Bool => .Bool,
+            .Date => .Date,
+            .Time => {
+                let precision: Option<u64> = p.parse_optional_length()?
+                let tz: TimezoneInfo = p.parse_optional_tz()
+                .Time { precision, tz }
+            },
+            .Timestamp => {
+                let precision: Option<u64> = p.parse_optional_length()?
+                let tz: TimezoneInfo = p.parse_optional_tz()
+                .Timestamp { precision, tz }
+            },
+            .Interval => .Interval,
+            .Bytea => .Bytea,
+            .Blob => .Blob(p.parse_optional_length()?),
+            .Binary => .Binary(p.parse_optional_length()?),
+            .Varbinary => .Varbinary(p.parse_optional_length()?),
+            .Uuid => .Uuid,
+            .Json => .Json,
+            .Jsonb => .Jsonb,
+            .Serial => .Serial,
+            .Bigserial => .BigSerial,
+            _ => {
+                let up: str = to_ascii_upper(value)
+                if up == "TIMESTAMPTZ" {
+                    let precision: Option<u64> = p.parse_optional_length()?
+                    .Timestamp { precision, tz: .Tz }
+                } else if up == "TIMETZ" {
+                    let precision: Option<u64> = p.parse_optional_length()?
+                    .Time { precision, tz: .Tz }
+                } else {
+                    let parts: Vec<Ident> = [Ident { value, quote_style: .None }]
+                    while p.consume_token(.Period) {
+                        parts.push(p.parse_identifier()?)
+                    }
+                    let modifiers: Vec<str> = []
+                    if p.consume_token(.LParen) {
+                        if !p.consume_token(.RParen) {
+                            while true {
+                                let mtok: TokenWithSpan = p.next_token()
+                                match mtok.token {
+                                    .Number { value: nv, .. } => modifiers.push(nv),
+                                    .Word(mw) => modifiers.push(mw.value),
+                                    .SingleQuotedString(ms) => modifiers.push("'$ms'"),
+                                    _ => fail Error.parser("unexpected token in type modifier", mtok.span),
+                                }
+                                if !p.consume_token(.Comma) {
+                                    break
+                                }
+                            }
+                            p.expect_token(.RParen)?
+                        }
+                    }
+                    .Custom { name: ObjectName { parts }, modifiers }
+                }
+            },
+        }
+    }
+
+    // Handle array suffix: `T[]`, `T[][]`
+    while p.peek_token() is .LBracket && p.peek_nth_token(1u64) is .RBracket {
+        let _ = p.next_token()
+        let _ = p.next_token()
+        dt = .Array(Box.new(move dt))
+    }
+    dt
+}
+
+/// Parse a `DateTimeField` (`YEAR`, `MONTH`, `DAY`, `EPOCH`, ...).
+priv fn p_parse_datetime_field(mut p: Parser) -> DateTimeField fails { Error } {
+    let tw: TokenWithSpan = p.next_token()
+    let Word { value, keyword, .. } = match tw.token {
+        .Word(w) => w,
+        _ => fail Error.parser("expected datetime field", tw.span),
+    }
+    match keyword {
+        .Year => .Year,
+        .Month => .Month,
+        .Week => .Week,
+        .Day => .Day,
+        .Hour => .Hour,
+        .Minute => .Minute,
+        .Second => .Second,
+        .Millisecond => .Millisecond,
+        .Microsecond => .Microsecond,
+        .Epoch => .Epoch,
+        .Dow => .Dow,
+        .Doy => .Doy,
+        .Quarter => .Quarter,
+        .Century => .Century,
+        .Timezone => .Timezone,
+        .TimezoneHour => .TimezoneHour,
+        .TimezoneMinute => .TimezoneMinute,
+        _ => .Custom(to_ascii_upper(value)),
+    }
+}
+
+/// Parse a single SQL statement.
+pub fn Parser.parse_statement(mut p: Parser) -> Statement fails { Error } {
+    p_enter(mut p)?
+    defer p_leave(mut p)
+    if p.peek_token() is .LParen {
+        return .Query(Box.new(p.parse_query()?))
+    }
+    let span: Span = p.peek_span()
+    let kw: Keyword = match p.peek_token() {
+        .Word(w) => w.keyword,
+        _ => fail Error.parser("expected SQL statement", span),
+    }
+    match kw {
+        .Select | .Values => .Query(Box.new(p.parse_query()?)),
+        .With => {
+            let _ = p.next_token()
+            let with: With = p_parse_with(mut p)?
+            if p.peek_keyword(.Insert) {
+                .Insert(p_parse_insert(mut p, false, .Some(with))?)
+            } else if p.peek_keyword(.Replace) {
+                .Insert(p_parse_insert(mut p, true, .Some(with))?)
+            } else if p.peek_keyword(.Update) {
+                .Update(p_parse_update(mut p, .Some(with))?)
+            } else if p.peek_keyword(.Delete) {
+                .Delete(p_parse_delete(mut p, .Some(with))?)
+            } else {
+                .Query(Box.new(p_parse_query_with(mut p, .Some(with))?))
+            }
+        },
+        .Insert => .Insert(p_parse_insert(mut p, false, .None)?),
+        .Replace => .Insert(p_parse_insert(mut p, true, .None)?),
+        .Update => .Update(p_parse_update(mut p, .None)?),
+        .Delete => .Delete(p_parse_delete(mut p, .None)?),
+        .Create => p_parse_create(mut p)?,
+        .Alter => p_parse_alter(mut p)?,
+        .Drop => .Drop(p_parse_drop(mut p)?),
+        .Begin => .StartTransaction(p_parse_begin(mut p)?),
+        .Start => .StartTransaction(p_parse_start_transaction(mut p)?),
+        .Commit => .Commit(p_parse_commit(mut p)?),
+        .Rollback => .Rollback(p_parse_rollback(mut p)?),
+        .Savepoint => p_parse_savepoint(mut p)?,
+        .Release => p_parse_release_savepoint(mut p)?,
+        .Explain => .Explain(p_parse_explain(mut p)?),
+        _ => fail Error.parser("unsupported or unexpected statement start", span),
+    }
+}
+
+/// Parse zero or more semicolon-separated SQL statements.
+pub fn Parser.parse_statements(mut p: Parser) -> Vec<Statement> fails { Error } {
+    let stmts: Vec<Statement> = []
+    let expecting_stmt_delim: bool = false
+    while !p.is_eof() {
+        while p.consume_token(.SemiColon) {
+            expecting_stmt_delim = false
+        }
+        if p.is_eof() {
+            break
+        }
+        if expecting_stmt_delim {
+            fail Error.parser("expected end of statement or `;`", p.peek_span())
+        }
+        stmts.push(p.parse_statement()?)
+        expecting_stmt_delim = true
+    }
+    stmts
+}
+
+/// Parse a SQL string into a list of statements under `dialect`.
+pub fn parse_sql(dialect: Dialect, sql: str) -> Vec<Statement> fails { Error } {
+    let p: Parser = Parser.from_sql(dialect, sql)?
+    p.parse_statements()?
+}
+
+/// Parse a SQL string expected to contain exactly one statement.
+pub fn parse_statement(dialect: Dialect, sql: str) -> Statement fails { Error } {
+    let p: Parser = Parser.from_sql(dialect, sql)?
+    let stmts: Vec<Statement> = p.parse_statements()?
+    if stmts.len() != 1u64 {
+        fail Error.parser("expected exactly 1 SQL statement, found ${stmts.len()}", Span.empty())
+    }
+    stmts[0].clone()
+}
+
+/// Parse a standalone SQL expression under `dialect`.
+pub fn parse_expr(dialect: Dialect, sql: str) -> Expr fails { Error } {
+    let p: Parser = Parser.from_sql(dialect, sql)?
+    let e: Expr = p.parse_expr()?
+    if !p.is_eof() {
+        fail Error.parser("unexpected trailing token in expression", p.peek_span())
+    }
+    e
+}

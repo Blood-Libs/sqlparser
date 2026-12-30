@@ -1,0 +1,155 @@
+/// Tokenizer tests across all 5 dialects: keywords, delimited identifiers, strings,
+/// numbers, placeholders, nested comments, operators, and exact `(line, column)` spans.
+namespace sqlparser
+
+test "tokenizer keywords case insensitive" {
+    let toks: Vec<TokenWithSpan> = tokenize(.Ansi, "select SeLeCt SELECT from Where")?
+    assert toks.len() == 6u64
+    assert toks[0].token is .Word(w0) && w0.keyword == .Select
+    assert toks[1].token is .Word(w1) && w1.keyword == .Select
+    assert toks[2].token is .Word(w2) && w2.keyword == .Select
+    assert toks[3].token is .Word(w3) && w3.keyword == .From
+    assert toks[4].token is .Word(w4) && w4.keyword == .Where
+    assert toks[5].token is .Eof
+}
+
+test "tokenizer delimited identifiers by dialect" {
+    // ANSI & PostgreSQL: double quotes with "" escape
+    let pg: Vec<TokenWithSpan> = tokenize(.PostgreSql, "\"user\" \"a\"\"b\"")?
+    assert pg[0].token == .Word(Word.quoted("user", '"'))
+    assert pg[1].token == .Word(Word.quoted("a\"b", '"'))
+
+    // MySQL: backticks with `` escape, and double quotes are string literals
+    let my: Vec<TokenWithSpan> = tokenize(.MySql, "`order` `a``b` \"hello\"")?
+    assert my[0].token == .Word(Word.quoted("order", '`'))
+    assert my[1].token == .Word(Word.quoted("a`b", '`'))
+    assert my[2].token == .DoubleQuotedString("hello")
+
+    // SQLite: "...", `...`, and [...] with ]] escape
+    let sq: Vec<TokenWithSpan> = tokenize(.Sqlite, "\"col1\" `col2` [col3] [a]]b]")?
+    assert sq[0].token == .Word(Word.quoted("col1", '"'))
+    assert sq[1].token == .Word(Word.quoted("col2", '`'))
+    assert sq[2].token == .Word(Word.quoted("col3", '['))
+    assert sq[3].token == .Word(Word.quoted("a]b", '['))
+
+    // PostgreSQL keeps `[` as LBracket for array subscripts
+    let pg_arr: Vec<TokenWithSpan> = tokenize(.PostgreSql, "arr[1]")?
+    assert pg_arr[1].token == .LBracket
+    assert pg_arr[3].token == .RBracket
+}
+
+test "tokenizer strings escapes and dollar quotes" {
+    // Standard single-quoted string with doubled quote escape
+    let s1: Vec<TokenWithSpan> = tokenize(.Ansi, "'it''s ok'")?
+    assert s1[0].token == .SingleQuotedString("it's ok")
+
+    // MySQL backslash escapes inside single-quoted string
+    let s2: Vec<TokenWithSpan> = tokenize(.MySql, "'line1\\nline2\\'s\\\\end'")?
+    assert s2[0].token == .SingleQuotedString("line1\nline2's\\end")
+
+    // PostgreSQL E'...' escaped string
+    let s3: Vec<TokenWithSpan> = tokenize(.PostgreSql, "E'a\\tb\\n\\'c\\''")?
+    assert s3[0].token == .EscapedStringLiteral("a\tb\n'c'")
+
+    // PostgreSQL $$...$$ and $tag$...$tag$ dollar-quoted strings
+    let s4: Vec<TokenWithSpan> = tokenize(.PostgreSql, r"$$hello 'world'$$ $body$a $$ b$body$")?
+    assert s4[0].token == .DollarQuotedString { value: "hello 'world'", tag: .None }
+    assert s4[1].token == .DollarQuotedString { value: r"a $$ b", tag: .Some("body") }
+
+    // Hex and national strings
+    let s5: Vec<TokenWithSpan> = tokenize(.Generic, "X'DEADBEEF' N'café'")?
+    assert s5[0].token == .HexStringLiteral("DEADBEEF")
+    assert s5[1].token == .NationalStringLiteral("café")
+}
+
+test "tokenizer numbers int float scientific hex underscores" {
+    let toks: Vec<TokenWithSpan> = tokenize(.PostgreSql, "0 42 3.14 .5 5. 1e10 2.5e-3 3E+7 0x1a2B 1_000_000 99L")?
+    assert toks[0].token == .Number { value: "0", is_long: false }
+    assert toks[1].token == .Number { value: "42", is_long: false }
+    assert toks[2].token == .Number { value: "3.14", is_long: false }
+    assert toks[3].token == .Number { value: ".5", is_long: false }
+    assert toks[4].token == .Number { value: "5.", is_long: false }
+    assert toks[5].token == .Number { value: "1e10", is_long: false }
+    assert toks[6].token == .Number { value: "2.5e-3", is_long: false }
+    assert toks[7].token == .Number { value: "3E+7", is_long: false }
+    assert toks[8].token == .Number { value: "0x1a2B", is_long: false }
+    assert toks[9].token == .Number { value: "1000000", is_long: false }
+    assert toks[10].token == .Number { value: "99", is_long: true }
+}
+
+test "tokenizer placeholders" {
+    let pg: Vec<TokenWithSpan> = tokenize(.PostgreSql, r"$1 $22 :user_id ? @tenant")?
+    assert pg[0].token == .Placeholder(r"$1")
+    assert pg[1].token == .Placeholder(r"$22")
+    assert pg[2].token == .Placeholder(":user_id")
+    assert pg[3].token == .Placeholder("?")
+    assert pg[4].token == .Placeholder("@tenant")
+
+    let sq: Vec<TokenWithSpan> = tokenize(.Sqlite, "? ?1 ?42 :name")?
+    assert sq[0].token == .Placeholder("?")
+    assert sq[1].token == .Placeholder("?1")
+    assert sq[2].token == .Placeholder("?42")
+    assert sq[3].token == .Placeholder(":name")
+}
+
+test "tokenizer comments single line nested block and mysql hash" {
+    // Line comments and nested block comments in PostgreSQL/ANSI
+    let sql: str = "SELECT -- ignore\n/* outer /* inner */ still outer */ 1"
+    let toks: Vec<TokenWithSpan> = tokenize(.PostgreSql, sql)?
+    assert toks.len() == 3u64
+    assert toks[0].token is .Word(w) && w.keyword == .Select
+    assert toks[1].token == .Number { value: "1", is_long: false }
+    assert toks[1].span.start.line == 2u64
+    assert toks[1].span.start.column == 37u64
+
+    // MySQL # single-line comment
+    let my: Vec<TokenWithSpan> = tokenize(.MySql, "SELECT # comment\n 2")?
+    assert my.len() == 3u64
+    assert my[1].token == .Number { value: "2", is_long: false }
+    assert my[1].span.start.line == 2u64
+    assert my[1].span.start.column == 2u64
+}
+
+test "tokenizer operators json and comparison" {
+    let toks: Vec<TokenWithSpan> = tokenize(.PostgreSql, "-> ->> #> #>> @> <@ #- ?& ?| :: || <> != <= >= <=> && << >> ~* !~ !~* ^@")?
+    assert toks[0].token == .Arrow
+    assert toks[1].token == .LongArrow
+    assert toks[2].token == .HashArrow
+    assert toks[3].token == .HashLongArrow
+    assert toks[4].token == .AtArrow
+    assert toks[5].token == .ArrowAt
+    assert toks[6].token == .HashMinus
+    assert toks[7].token == .QuestionAnd
+    assert toks[8].token == .QuestionPipe
+    assert toks[9].token == .DoubleColon
+    assert toks[10].token == .StringConcat
+    assert toks[11].token == .Neq
+    assert toks[12].token == .Neq
+    assert toks[13].token == .LtEq
+    assert toks[14].token == .GtEq
+    assert toks[15].token == .Spaceship
+    assert toks[16].token == .DoubleAmpersand
+    assert toks[17].token == .ShiftLeft
+    assert toks[18].token == .ShiftRight
+    assert toks[19].token == .TildeStar
+    assert toks[20].token == .ExclamationMarkTilde
+    assert toks[21].token == .ExclamationMarkTildeStar
+    assert toks[22].token == .CaretAt
+}
+
+test "tokenizer error spans accurate line and column" {
+    let r1: Result<Vec<TokenWithSpan>, Error> = try { tokenize(.PostgreSql, "SELECT\n  'unterminated")? }
+    assert r1 is .Err(e1) && e1.kind == .Tokenizer && e1.span.start.line == 2u64 && e1.span.start.column == 3u64
+
+    let r2: Result<Vec<TokenWithSpan>, Error> = try { tokenize(.Ansi, "SELECT 1\n/* outer /* inner */")? }
+    assert r2 is .Err(e2) && e2.kind == .Tokenizer && e2.span.start.line == 2u64 && e2.span.start.column == 1u64
+
+    let r3: Result<Vec<TokenWithSpan>, Error> = try { tokenize(.PostgreSql, "SELECT\n   $$$$no end")? }
+    assert r3 is .Err(e3) && e3.kind == .Tokenizer && e3.span.start.line == 2u64 && e3.span.start.column == 4u64
+
+    let r4: Result<Vec<TokenWithSpan>, Error> = try { tokenize(.Ansi, "SELECT \"unclosed")? }
+    assert r4 is .Err(e4) && e4.kind == .Tokenizer && e4.span.start.line == 1u64 && e4.span.start.column == 8u64
+
+    let r5: Result<Vec<TokenWithSpan>, Error> = try { tokenize(.Generic, "SELECT 0x")? }
+    assert r5 is .Err(e5) && e5.kind == .Tokenizer && e5.span.start.line == 1u64 && e5.span.start.column == 8u64
+}

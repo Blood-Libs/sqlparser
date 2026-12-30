@@ -1,0 +1,540 @@
+/// SQL keywords and case-insensitive lookup table.
+namespace sqlparser
+
+/// Recognized SQL keywords (`NoKeyword` for ordinary identifiers).
+@derive(Copy, Eq, Show)
+pub enum Keyword {
+    NoKeyword
+    // Query & clauses
+    Select
+    Distinct
+    All
+    From
+    Where
+    Group
+    By
+    Having
+    Order
+    Asc
+    Desc
+    Nulls
+    First
+    Last
+    Limit
+    Offset
+    Fetch
+    Next
+    Rows
+    Row
+    Only
+    With
+    Recursive
+    Materialized
+    As
+    Into
+    Qualify
+    Window
+    Over
+    Partition
+    Range
+    Groups
+    Between
+    Unbounded
+    Preceding
+    Following
+    Current
+    Exclude
+    Ties
+    Others
+    Filter
+    Within
+    // Set operations
+    Union
+    Intersect
+    Except
+    // Joins & table factors
+    Join
+    Inner
+    Left
+    Right
+    Full
+    Outer
+    Cross
+    Natural
+    On
+    Using
+    Lateral
+    // Locking
+    For
+    Update
+    Share
+    Of
+    Nowait
+    Skip
+    Locked
+    // Expressions & predicates
+    And
+    Or
+    Not
+    Xor
+    Is
+    Null
+    True
+    False
+    Unknown
+    In
+    Like
+    Ilike
+    Similar
+    To
+    Escape
+    Exists
+    Case
+    When
+    Then
+    Else
+    End
+    Cast
+    Extract
+    Interval
+    Array
+    Any
+    Some
+    Collate
+    At
+    Time
+    Zone
+    Without
+    Trim
+    Both
+    Leading
+    Trailing
+    Substring
+    Position
+    Div
+    Regexp
+    Match
+    Glob
+    Isnull
+    Notnull
+    // Date/time fields
+    Year
+    Month
+    Week
+    Day
+    Hour
+    Minute
+    Second
+    Millisecond
+    Microsecond
+    Epoch
+    Dow
+    Doy
+    Quarter
+    Century
+    Timezone
+    TimezoneHour
+    TimezoneMinute
+    // DML
+    Insert
+    Values
+    Value
+    Default
+    Conflict
+    Do
+    Nothing
+    Duplicate
+    Key
+    Returning
+    Set
+    Delete
+    Replace
+    Ignore
+    Abort
+    Fail
+    Rollback
+    // DDL
+    Create
+    Temp
+    Temporary
+    Table
+    If
+    Primary
+    Unique
+    Check
+    References
+    Foreign
+    Constraint
+    Cascade
+    Restrict
+    No
+    Action
+    Generated
+    Always
+    Stored
+    Virtual
+    Identity
+    Autoincrement
+    AutoIncrement
+    Index
+    Concurrently
+    Alter
+    Add
+    Drop
+    Column
+    Rename
+    View
+    // Data types
+    Char
+    Character
+    Varying
+    Varchar
+    Text
+    Tinyint
+    Smallint
+    Int
+    Integer
+    Bigint
+    Unsigned
+    Signed
+    Zerofill
+    Real
+    Float
+    Double
+    Precision
+    Decimal
+    Dec
+    Numeric
+    Boolean
+    Bool
+    Date
+    Timestamp
+    Bytea
+    Blob
+    Binary
+    Varbinary
+    Uuid
+    Json
+    Jsonb
+    Serial
+    Bigserial
+    // Transactions
+    Begin
+    Start
+    Transaction
+    Work
+    Commit
+    Savepoint
+    Release
+    Chain
+    Deferred
+    Immediate
+    Exclusive
+    Isolation
+    Level
+    Read
+    Write
+    Committed
+    Uncommitted
+    Repeatable
+    Serializable
+    // Explain
+    Explain
+    Query
+    Plan
+    Analyze
+    Analyse
+    Verbose
+    Format
+}
+
+/// Convert ASCII letters in `s` to uppercase into a new `str`.
+pub fn to_ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let has_lower: bool = for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b >= 'a' && b <= 'z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_lower {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Case-insensitive SQL keyword lookup. Returns `Keyword.NoKeyword` if not recognized.
+pub fn lookup_keyword(raw: str) -> Keyword {
+    let n: u64 = raw.len()
+    if n < 2u64 || n > 16u64 {
+        return .NoKeyword
+    }
+    let up: str = to_ascii_upper(raw)
+    match up {
+        "ABORT" => .Abort,
+        "ACTION" => .Action,
+        "ADD" => .Add,
+        "ALL" => .All,
+        "ALTER" => .Alter,
+        "ALWAYS" => .Always,
+        "ANALYSE" => .Analyse,
+        "ANALYZE" => .Analyze,
+        "AND" => .And,
+        "ANY" => .Any,
+        "ARRAY" => .Array,
+        "AS" => .As,
+        "ASC" => .Asc,
+        "AT" => .At,
+        "AUTOINCREMENT" => .Autoincrement,
+        "AUTO_INCREMENT" => .AutoIncrement,
+        "BEGIN" => .Begin,
+        "BETWEEN" => .Between,
+        "BIGINT" => .Bigint,
+        "BIGSERIAL" => .Bigserial,
+        "BINARY" => .Binary,
+        "BLOB" => .Blob,
+        "BOOL" => .Bool,
+        "BOOLEAN" => .Boolean,
+        "BOTH" => .Both,
+        "BY" => .By,
+        "BYTEA" => .Bytea,
+        "CASCADE" => .Cascade,
+        "CASE" => .Case,
+        "CAST" => .Cast,
+        "CENTURY" => .Century,
+        "CHAIN" => .Chain,
+        "CHAR" => .Char,
+        "CHARACTER" => .Character,
+        "CHECK" => .Check,
+        "COLLATE" => .Collate,
+        "COLUMN" => .Column,
+        "COMMIT" => .Commit,
+        "COMMITTED" => .Committed,
+        "CONCURRENTLY" => .Concurrently,
+        "CONFLICT" => .Conflict,
+        "CONSTRAINT" => .Constraint,
+        "CREATE" => .Create,
+        "CROSS" => .Cross,
+        "CURRENT" => .Current,
+        "DATE" => .Date,
+        "DAY" => .Day,
+        "DEC" => .Dec,
+        "DECIMAL" => .Decimal,
+        "DEFAULT" => .Default,
+        "DEFERRED" => .Deferred,
+        "DELETE" => .Delete,
+        "DESC" => .Desc,
+        "DISTINCT" => .Distinct,
+        "DIV" => .Div,
+        "DO" => .Do,
+        "DOUBLE" => .Double,
+        "DOW" => .Dow,
+        "DOY" => .Doy,
+        "DROP" => .Drop,
+        "DUPLICATE" => .Duplicate,
+        "ELSE" => .Else,
+        "END" => .End,
+        "EPOCH" => .Epoch,
+        "ESCAPE" => .Escape,
+        "EXCEPT" => .Except,
+        "EXCLUDE" => .Exclude,
+        "EXCLUSIVE" => .Exclusive,
+        "EXISTS" => .Exists,
+        "EXPLAIN" => .Explain,
+        "EXTRACT" => .Extract,
+        "FAIL" => .Fail,
+        "FALSE" => .False,
+        "FETCH" => .Fetch,
+        "FILTER" => .Filter,
+        "FIRST" => .First,
+        "FLOAT" => .Float,
+        "FOLLOWING" => .Following,
+        "FOR" => .For,
+        "FOREIGN" => .Foreign,
+        "FORMAT" => .Format,
+        "FROM" => .From,
+        "FULL" => .Full,
+        "GENERATED" => .Generated,
+        "GLOB" => .Glob,
+        "GROUP" => .Group,
+        "GROUPS" => .Groups,
+        "HAVING" => .Having,
+        "HOUR" => .Hour,
+        "IDENTITY" => .Identity,
+        "IF" => .If,
+        "IGNORE" => .Ignore,
+        "ILIKE" => .Ilike,
+        "IMMEDIATE" => .Immediate,
+        "IN" => .In,
+        "INDEX" => .Index,
+        "INNER" => .Inner,
+        "INSERT" => .Insert,
+        "INT" => .Int,
+        "INTEGER" => .Integer,
+        "INTERSECT" => .Intersect,
+        "INTERVAL" => .Interval,
+        "INTO" => .Into,
+        "IS" => .Is,
+        "ISNULL" => .Isnull,
+        "ISOLATION" => .Isolation,
+        "JOIN" => .Join,
+        "JSON" => .Json,
+        "JSONB" => .Jsonb,
+        "KEY" => .Key,
+        "LAST" => .Last,
+        "LATERAL" => .Lateral,
+        "LEADING" => .Leading,
+        "LEFT" => .Left,
+        "LEVEL" => .Level,
+        "LIKE" => .Like,
+        "LIMIT" => .Limit,
+        "LOCKED" => .Locked,
+        "MATCH" => .Match,
+        "MATERIALIZED" => .Materialized,
+        "MICROSECOND" => .Microsecond,
+        "MILLISECOND" => .Millisecond,
+        "MINUTE" => .Minute,
+        "MONTH" => .Month,
+        "NATURAL" => .Natural,
+        "NEXT" => .Next,
+        "NO" => .No,
+        "NOT" => .Not,
+        "NOTHING" => .Nothing,
+        "NOTNULL" => .Notnull,
+        "NOWAIT" => .Nowait,
+        "NULL" => .Null,
+        "NULLS" => .Nulls,
+        "NUMERIC" => .Numeric,
+        "OF" => .Of,
+        "OFFSET" => .Offset,
+        "ON" => .On,
+        "ONLY" => .Only,
+        "OR" => .Or,
+        "ORDER" => .Order,
+        "OTHERS" => .Others,
+        "OUTER" => .Outer,
+        "OVER" => .Over,
+        "PARTITION" => .Partition,
+        "PLAN" => .Plan,
+        "POSITION" => .Position,
+        "PRECEDING" => .Preceding,
+        "PRECISION" => .Precision,
+        "PRIMARY" => .Primary,
+        "QUALIFY" => .Qualify,
+        "QUARTER" => .Quarter,
+        "QUERY" => .Query,
+        "RANGE" => .Range,
+        "READ" => .Read,
+        "REAL" => .Real,
+        "RECURSIVE" => .Recursive,
+        "REFERENCES" => .References,
+        "REGEXP" => .Regexp,
+        "RELEASE" => .Release,
+        "RENAME" => .Rename,
+        "REPEATABLE" => .Repeatable,
+        "REPLACE" => .Replace,
+        "RESTRICT" => .Restrict,
+        "RETURNING" => .Returning,
+        "RIGHT" => .Right,
+        "ROLLBACK" => .Rollback,
+        "ROW" => .Row,
+        "ROWS" => .Rows,
+        "SAVEPOINT" => .Savepoint,
+        "SECOND" => .Second,
+        "SELECT" => .Select,
+        "SERIAL" => .Serial,
+        "SERIALIZABLE" => .Serializable,
+        "SET" => .Set,
+        "SHARE" => .Share,
+        "SIGNED" => .Signed,
+        "SIMILAR" => .Similar,
+        "SKIP" => .Skip,
+        "SMALLINT" => .Smallint,
+        "SOME" => .Some,
+        "START" => .Start,
+        "STORED" => .Stored,
+        "SUBSTRING" => .Substring,
+        "TABLE" => .Table,
+        "TEMP" => .Temp,
+        "TEMPORARY" => .Temporary,
+        "TEXT" => .Text,
+        "THEN" => .Then,
+        "TIES" => .Ties,
+        "TIME" => .Time,
+        "TIMESTAMP" => .Timestamp,
+        "TIMEZONE" => .Timezone,
+        "TIMEZONE_HOUR" => .TimezoneHour,
+        "TIMEZONE_MINUTE" => .TimezoneMinute,
+        "TINYINT" => .Tinyint,
+        "TO" => .To,
+        "TRAILING" => .Trailing,
+        "TRANSACTION" => .Transaction,
+        "TRIM" => .Trim,
+        "TRUE" => .True,
+        "UNBOUNDED" => .Unbounded,
+        "UNCOMMITTED" => .Uncommitted,
+        "UNION" => .Union,
+        "UNIQUE" => .Unique,
+        "UNKNOWN" => .Unknown,
+        "UNSIGNED" => .Unsigned,
+        "UPDATE" => .Update,
+        "USING" => .Using,
+        "UUID" => .Uuid,
+        "VALUE" => .Value,
+        "VALUES" => .Values,
+        "VARBINARY" => .Varbinary,
+        "VARCHAR" => .Varchar,
+        "VARYING" => .Varying,
+        "VERBOSE" => .Verbose,
+        "VIEW" => .View,
+        "VIRTUAL" => .Virtual,
+        "WEEK" => .Week,
+        "WHEN" => .When,
+        "WHERE" => .Where,
+        "WINDOW" => .Window,
+        "WITH" => .With,
+        "WITHIN" => .Within,
+        "WITHOUT" => .Without,
+        "WORK" => .Work,
+        "WRITE" => .Write,
+        "XOR" => .Xor,
+        "YEAR" => .Year,
+        "ZEROFILL" => .Zerofill,
+        "ZONE" => .Zone,
+        _ => .NoKeyword,
+    }
+}
+
+/// Keywords that cannot be used as an implicit (without `AS`) table alias.
+pub fn is_reserved_for_table_alias(kw: Keyword) -> bool {
+    match kw {
+        .Select | .From | .Where | .Group | .Having | .Order | .Limit | .Offset | .Fetch
+        | .Union | .Intersect | .Except | .Join | .Inner | .Left | .Right | .Full | .Outer
+        | .Cross | .Natural | .On | .Using | .Set | .Values | .Returning | .Window | .Qualify
+        | .For | .Into | .Lateral | .When | .Then | .Else | .End | .And | .Or | .Not => true,
+        _ => false,
+    }
+}
+
+/// Keywords that cannot be used as an implicit (without `AS`) column alias.
+pub fn is_reserved_for_column_alias(kw: Keyword) -> bool {
+    match kw {
+        .Select | .From | .Where | .Group | .Having | .Order | .Limit | .Offset | .Fetch
+        | .Union | .Intersect | .Except | .Join | .Inner | .Left | .Right | .Full | .Outer
+        | .Cross | .Natural | .On | .Using | .Set | .Values | .Returning | .Window | .Qualify
+        | .For | .Into | .When | .Then | .Else | .End => true,
+        _ => false,
+    }
+}

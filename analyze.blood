@@ -1,0 +1,639 @@
+/// SQL AST visitors and static analysis utilities (table extraction, `SELECT *` detection,
+/// unfiltered `UPDATE`/`DELETE` detection, placeholder listing, and summary reports).
+namespace sqlparser
+
+/// High-level category of a parsed `Statement`.
+@derive(Copy, Eq, Show)
+pub enum StatementKind {
+    Query
+    Insert
+    Update
+    Delete
+    CreateTable
+    CreateIndex
+    AlterTable
+    Drop
+    CreateView
+    Transaction
+    Explain
+}
+
+/// Return the high-level `StatementKind` for `stmt`.
+pub fn Statement.kind(stmt: Statement) -> StatementKind {
+    match stmt {
+        .Query(_) => .Query,
+        .Insert(_) => .Insert,
+        .Update(_) => .Update,
+        .Delete(_) => .Delete,
+        .CreateTable(_) => .CreateTable,
+        .CreateIndex(_) => .CreateIndex,
+        .AlterTable(_) => .AlterTable,
+        .Drop(_) => .Drop,
+        .CreateView(_) => .CreateView,
+        .StartTransaction(_) | .Commit(_) | .Rollback(_) | .Savepoint { .. } | .ReleaseSavepoint { .. } => .Transaction,
+        .Explain(_) => .Explain,
+    }
+}
+
+/// Aggregated static analysis report for a SQL statement.
+@derive(Eq, Show)
+pub struct AnalysisReport {
+    pub kind: StatementKind
+    pub tables: Vec<str>
+    pub cte_names: Vec<str>
+    pub placeholders: Vec<str>
+    pub has_select_star: bool
+    pub unfiltered_update: bool
+    pub unfiltered_delete: bool
+}
+
+// ---------------------------------------------------------------------------
+// Generic pre-order AST visitors
+// ---------------------------------------------------------------------------
+
+priv fn walk_expr(e: Expr, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    on_expr(e)
+    match e {
+        .Identifier(_) | .CompoundIdentifier(_) | .Value(_) | .TypedString { .. } => {},
+        .UnaryOp { expr, .. } => walk_expr(expr.view(), on_expr, on_rel, on_sel),
+        .BinaryOp { left, right, .. } => {
+            walk_expr(left.view(), on_expr, on_rel, on_sel)
+            walk_expr(right.view(), on_expr, on_rel, on_sel)
+        },
+        .IsNull(x) | .IsNotNull(x) | .IsTrue(x) | .IsNotTrue(x)
+        | .IsFalse(x) | .IsNotFalse(x) | .IsUnknown(x) | .IsNotUnknown(x)
+        | .Nested(x) | .Extract { expr: x, .. } | .Interval { value: x, .. }
+        | .Cast { expr: x, .. } | .Collate { expr: x, .. } => {
+            walk_expr(x.view(), on_expr, on_rel, on_sel)
+        },
+        .IsDistinctFrom { left, right } | .IsNotDistinctFrom { left, right }
+        | .AnyOp { left, right, .. } | .AllOp { left, right, .. } => {
+            walk_expr(left.view(), on_expr, on_rel, on_sel)
+            walk_expr(right.view(), on_expr, on_rel, on_sel)
+        },
+        .InList { expr, list, .. } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            for i in 0u64..list.len() {
+                walk_expr(list[i], on_expr, on_rel, on_sel)
+            }
+        },
+        .InSubquery { expr, subquery, .. } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            walk_query(subquery.view(), on_expr, on_rel, on_sel)
+        },
+        .Between { expr, low, high, .. } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            walk_expr(low.view(), on_expr, on_rel, on_sel)
+            walk_expr(high.view(), on_expr, on_rel, on_sel)
+        },
+        .Like { expr, pattern, .. } | .ILike { expr, pattern, .. } | .SimilarTo { expr, pattern, .. } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            walk_expr(pattern.view(), on_expr, on_rel, on_sel)
+        },
+        .Exists { subquery, .. } | .Subquery(subquery) | .ArraySubquery(subquery) => {
+            walk_query(subquery.view(), on_expr, on_rel, on_sel)
+        },
+        .Tuple(elems) | .Array(elems) => {
+            for i in 0u64..elems.len() {
+                walk_expr(elems[i], on_expr, on_rel, on_sel)
+            }
+        },
+        .Subscript { expr, index } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            walk_expr(index.view(), on_expr, on_rel, on_sel)
+        },
+        .Case { operand, conditions, results, else_result } => {
+            if operand is .Some(op) {
+                walk_expr(op.view(), on_expr, on_rel, on_sel)
+            }
+            for i in 0u64..conditions.len() {
+                walk_expr(conditions[i], on_expr, on_rel, on_sel)
+                if i < results.len() {
+                    walk_expr(results[i], on_expr, on_rel, on_sel)
+                }
+            }
+            if else_result is .Some(er) {
+                walk_expr(er.view(), on_expr, on_rel, on_sel)
+            }
+        },
+        .Function(fc) => {
+            for i in 0u64..fc.args.len() {
+                match fc.args[i] {
+                    .Unnamed(ae) => walk_fn_arg_expr(ae, on_expr, on_rel, on_sel),
+                    .Named { arg, .. } => walk_fn_arg_expr(arg, on_expr, on_rel, on_sel),
+                }
+            }
+            walk_order_by_list(fc.order_by.view_of(), on_expr, on_rel, on_sel)
+            if fc.filter is .Some(flt) {
+                walk_expr(flt.view(), on_expr, on_rel, on_sel)
+            }
+            if fc.over is .Some(ov) {
+                if ov is .WindowSpec(ws) {
+                    walk_window_spec(ws, on_expr, on_rel, on_sel)
+                }
+            }
+        },
+        .Trim { expr, trim_what, .. } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            if trim_what is .Some(tw) {
+                walk_expr(tw.view(), on_expr, on_rel, on_sel)
+            }
+        },
+        .Substring { expr, substring_from, substring_for } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            if substring_from is .Some(sf) {
+                walk_expr(sf.view(), on_expr, on_rel, on_sel)
+            }
+            if substring_for is .Some(sfor) {
+                walk_expr(sfor.view(), on_expr, on_rel, on_sel)
+            }
+        },
+        .Position { expr, in_expr } => {
+            walk_expr(expr.view(), on_expr, on_rel, on_sel)
+            walk_expr(in_expr.view(), on_expr, on_rel, on_sel)
+        },
+        .AtTimeZone { timestamp, time_zone } => {
+            walk_expr(timestamp.view(), on_expr, on_rel, on_sel)
+            walk_expr(time_zone.view(), on_expr, on_rel, on_sel)
+        },
+    }
+}
+
+priv fn walk_fn_arg_expr(ae: FunctionArgExpr, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    if ae is .Expr(e) {
+        walk_expr(e, on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_order_by_list(items: [OrderByExpr], on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    for i in 0u64..items.len() {
+        walk_expr(items[i].expr, on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_window_spec(ws: WindowSpec, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    for i in 0u64..ws.partition_by.len() {
+        walk_expr(ws.partition_by[i], on_expr, on_rel, on_sel)
+    }
+    walk_order_by_list(ws.order_by.view_of(), on_expr, on_rel, on_sel)
+    if ws.window_frame is .Some(wf) {
+        walk_window_bound(wf.start_bound, on_expr, on_rel, on_sel)
+        if wf.end_bound is .Some(eb) {
+            walk_window_bound(eb, on_expr, on_rel, on_sel)
+        }
+    }
+}
+
+priv fn walk_window_bound(b: WindowFrameBound, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    match b {
+        .CurrentRow => {},
+        .Preceding(opt) => {
+            if opt is .Some(e) { walk_expr(e.view(), on_expr, on_rel, on_sel) }
+        },
+        .Following(opt) => {
+            if opt is .Some(e) { walk_expr(e.view(), on_expr, on_rel, on_sel) }
+        },
+    }
+}
+
+priv fn walk_select_items(items: [SelectItem], on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    for i in 0u64..items.len() {
+        match items[i] {
+            .UnnamedExpr(e) => walk_expr(e, on_expr, on_rel, on_sel),
+            .ExprWithAlias { expr, .. } => walk_expr(expr, on_expr, on_rel, on_sel),
+            .QualifiedWildcard(_) | .Wildcard => {},
+        }
+    }
+}
+
+priv fn walk_table_factor(tf: TableFactor, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    match tf {
+        .Table { name, .. } => on_rel(name),
+        .Derived { subquery, .. } => walk_query(subquery.view(), on_expr, on_rel, on_sel),
+        .NestedJoin(twj) => walk_table_with_joins(twj.view(), on_expr, on_rel, on_sel),
+    }
+}
+
+priv fn walk_join_constraint(c: JoinConstraint, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    if c is .On(e) {
+        walk_expr(e, on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_table_with_joins(twj: TableWithJoins, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    walk_table_factor(twj.relation, on_expr, on_rel, on_sel)
+    for i in 0u64..twj.joins.len() {
+        walk_table_factor(twj.joins[i].relation, on_expr, on_rel, on_sel)
+        match twj.joins[i].join_operator {
+            .Join(c) | .Inner(c) | .LeftOuter(c) | .RightOuter(c) | .FullOuter(c) => {
+                walk_join_constraint(c, on_expr, on_rel, on_sel)
+            },
+            .CrossJoin | .NaturalInner | .NaturalLeftOuter | .NaturalRightOuter | .NaturalFullOuter => {},
+        }
+    }
+}
+
+priv fn walk_from_list(from: [TableWithJoins], on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    for i in 0u64..from.len() {
+        walk_table_with_joins(from[i], on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_select(s: Select, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    on_sel(s)
+    if s.distinct is .Some(d) {
+        if d is .On(exprs) {
+            for i in 0u64..exprs.len() {
+                walk_expr(exprs[i], on_expr, on_rel, on_sel)
+            }
+        }
+    }
+    walk_select_items(s.projection.view_of(), on_expr, on_rel, on_sel)
+    walk_from_list(s.from.view_of(), on_expr, on_rel, on_sel)
+    if s.selection is .Some(w) {
+        walk_expr(w, on_expr, on_rel, on_sel)
+    }
+    if s.group_by is .Expressions(exprs) {
+        for i in 0u64..exprs.len() {
+            walk_expr(exprs[i], on_expr, on_rel, on_sel)
+        }
+    }
+    if s.having is .Some(h) {
+        walk_expr(h, on_expr, on_rel, on_sel)
+    }
+    for i in 0u64..s.named_window.len() {
+        walk_window_spec(s.named_window[i].spec, on_expr, on_rel, on_sel)
+    }
+    if s.qualify is .Some(q) {
+        walk_expr(q, on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_set_expr(se: SetExpr, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    match se {
+        .Select(sel) => walk_select(sel.view(), on_expr, on_rel, on_sel),
+        .Query(q) => walk_query(q.view(), on_expr, on_rel, on_sel),
+        .SetOperation { left, right, .. } => {
+            walk_set_expr(left.view(), on_expr, on_rel, on_sel)
+            walk_set_expr(right.view(), on_expr, on_rel, on_sel)
+        },
+        .Values(rows) => {
+            for i in 0u64..rows.len() {
+                for j in 0u64..rows[i].len() {
+                    walk_expr(rows[i][j], on_expr, on_rel, on_sel)
+                }
+            }
+        },
+    }
+}
+
+priv fn walk_query(q: Query, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    if q.with is .Some(w) {
+        for i in 0u64..w.cte_tables.len() {
+            walk_query(w.cte_tables[i].query.view(), on_expr, on_rel, on_sel)
+        }
+    }
+    walk_set_expr(q.body.view(), on_expr, on_rel, on_sel)
+    walk_order_by_list(q.order_by.view_of(), on_expr, on_rel, on_sel)
+    if q.limit is .Some(lim) {
+        walk_expr(lim, on_expr, on_rel, on_sel)
+    }
+    if q.offset is .Some(off) {
+        walk_expr(off, on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_assignments(items: [Assignment], on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    for i in 0u64..items.len() {
+        walk_expr(items[i].value, on_expr, on_rel, on_sel)
+    }
+}
+
+priv fn walk_column_def(col: ColumnDef, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    for i in 0u64..col.options.len() {
+        match col.options[i].option {
+            .Default(e) | .Check(e) | .Generated { expr: e, .. } => {
+                walk_expr(e, on_expr, on_rel, on_sel)
+            },
+            .ForeignKey { foreign_table, .. } => on_rel(foreign_table),
+            _ => {},
+        }
+    }
+}
+
+priv fn walk_table_constraint(tc: TableConstraint, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    match tc {
+        .Unique { .. } => {},
+        .ForeignKey { foreign_table, .. } => on_rel(foreign_table),
+        .Check { expr, .. } => walk_expr(expr, on_expr, on_rel, on_sel),
+    }
+}
+
+priv fn walk_statement(stmt: Statement, on_expr: Expr -> (), on_rel: ObjectName -> (), on_sel: Select -> ()) {
+    match stmt {
+        .Query(q) => walk_query(q.view(), on_expr, on_rel, on_sel),
+        .Insert(ins) => {
+            if ins.with is .Some(w) {
+                for i in 0u64..w.cte_tables.len() {
+                    walk_query(w.cte_tables[i].query.view(), on_expr, on_rel, on_sel)
+                }
+            }
+            on_rel(ins.table_name)
+            if ins.source is .Query(q) {
+                walk_query(q.view(), on_expr, on_rel, on_sel)
+            }
+            if ins.on is .Some(on_clause) {
+                match on_clause {
+                    .OnConflict { target_where, action, .. } => {
+                        if target_where is .Some(tw) {
+                            walk_expr(tw, on_expr, on_rel, on_sel)
+                        }
+                        if action is .DoUpdate { assignments, selection } {
+                            walk_assignments(assignments.view_of(), on_expr, on_rel, on_sel)
+                            if selection is .Some(sel) {
+                                walk_expr(sel, on_expr, on_rel, on_sel)
+                            }
+                        }
+                    },
+                    .OnDuplicateKeyUpdate(assignments) => {
+                        walk_assignments(assignments.view_of(), on_expr, on_rel, on_sel)
+                    },
+                }
+            }
+            walk_select_items(ins.returning.view_of(), on_expr, on_rel, on_sel)
+        },
+        .Update(upd) => {
+            if upd.with is .Some(w) {
+                for i in 0u64..w.cte_tables.len() {
+                    walk_query(w.cte_tables[i].query.view(), on_expr, on_rel, on_sel)
+                }
+            }
+            walk_table_with_joins(upd.table, on_expr, on_rel, on_sel)
+            walk_assignments(upd.assignments.view_of(), on_expr, on_rel, on_sel)
+            walk_from_list(upd.from.view_of(), on_expr, on_rel, on_sel)
+            if upd.selection is .Some(w) {
+                walk_expr(w, on_expr, on_rel, on_sel)
+            }
+            walk_order_by_list(upd.order_by.view_of(), on_expr, on_rel, on_sel)
+            if upd.limit is .Some(lim) {
+                walk_expr(lim, on_expr, on_rel, on_sel)
+            }
+            walk_select_items(upd.returning.view_of(), on_expr, on_rel, on_sel)
+        },
+        .Delete(del) => {
+            if del.with is .Some(w) {
+                for i in 0u64..w.cte_tables.len() {
+                    walk_query(w.cte_tables[i].query.view(), on_expr, on_rel, on_sel)
+                }
+            }
+            walk_from_list(del.from.view_of(), on_expr, on_rel, on_sel)
+            walk_from_list(del.using.view_of(), on_expr, on_rel, on_sel)
+            if del.selection is .Some(w) {
+                walk_expr(w, on_expr, on_rel, on_sel)
+            }
+            walk_order_by_list(del.order_by.view_of(), on_expr, on_rel, on_sel)
+            if del.limit is .Some(lim) {
+                walk_expr(lim, on_expr, on_rel, on_sel)
+            }
+            walk_select_items(del.returning.view_of(), on_expr, on_rel, on_sel)
+        },
+        .CreateTable(ct) => {
+            on_rel(ct.name)
+            for i in 0u64..ct.columns.len() {
+                walk_column_def(ct.columns[i], on_expr, on_rel, on_sel)
+            }
+            for i in 0u64..ct.constraints.len() {
+                walk_table_constraint(ct.constraints[i], on_expr, on_rel, on_sel)
+            }
+            if ct.query is .Some(q) {
+                walk_query(q.view(), on_expr, on_rel, on_sel)
+            }
+        },
+        .CreateIndex(ci) => {
+            on_rel(ci.table_name)
+            walk_order_by_list(ci.columns.view_of(), on_expr, on_rel, on_sel)
+            if ci.predicate is .Some(pred) {
+                walk_expr(pred, on_expr, on_rel, on_sel)
+            }
+        },
+        .AlterTable(at) => {
+            on_rel(at.name)
+            for i in 0u64..at.operations.len() {
+                match at.operations[i] {
+                    .AddColumn { column_def, .. } => walk_column_def(column_def, on_expr, on_rel, on_sel),
+                    .AddConstraint(tc) => walk_table_constraint(tc, on_expr, on_rel, on_sel),
+                    .RenameTable { table_name } => on_rel(table_name),
+                    _ => {},
+                }
+            }
+        },
+        .Drop(dr) => {
+            if dr.object_type is .Table | .View | .MaterializedView {
+                for i in 0u64..dr.names.len() {
+                    on_rel(dr.names[i])
+                }
+            }
+        },
+        .CreateView(cv) => {
+            on_rel(cv.name)
+            walk_query(cv.query.view(), on_expr, on_rel, on_sel)
+        },
+        .StartTransaction(_) | .Commit(_) | .Rollback(_) | .Savepoint { .. } | .ReleaseSavepoint { .. } => {},
+        .Explain(ex) => walk_statement(ex.statement.view(), on_expr, on_rel, on_sel),
+    }
+}
+
+/// Visit every `Expr` in `stmt` in pre-order.
+pub fn visit_expressions(stmt: Statement, f: Expr -> ()) {
+    walk_statement(stmt, f, { _ => {} }, { _ => {} })
+}
+
+/// Visit every referenced relation (`ObjectName`) in `stmt`.
+pub fn visit_relations(stmt: Statement, f: ObjectName -> ()) {
+    walk_statement(stmt, { _ => {} }, f, { _ => {} })
+}
+
+/// Visit every `Select` node in `stmt` (including subqueries, CTEs, views, and `INSERT ... SELECT`).
+pub fn visit_selects(stmt: Statement, f: Select -> ()) {
+    walk_statement(stmt, { _ => {} }, { _ => {} }, f)
+}
+
+// ---------------------------------------------------------------------------
+// CTE collection & concrete analysis helpers
+// ---------------------------------------------------------------------------
+
+priv fn collect_ctes_with(w: With, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    for i in 0u64..w.cte_tables.len() {
+        let key: str = to_ascii_upper(w.cte_tables[i].alias.name.value)
+        if seen.insert(key) {
+            out.push(w.cte_tables[i].alias.name.value.clone())
+        }
+        collect_ctes_query(w.cte_tables[i].query.view(), mut seen, mut out)
+    }
+}
+
+priv fn collect_ctes_query(q: Query, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    if q.with is .Some(w) {
+        collect_ctes_with(w, mut seen, mut out)
+    }
+    collect_ctes_set_expr(q.body.view(), mut seen, mut out)
+}
+
+priv fn collect_ctes_set_expr(se: SetExpr, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    match se {
+        .Select(sel) => collect_ctes_select(sel.view(), mut seen, mut out),
+        .Query(q) => collect_ctes_query(q.view(), mut seen, mut out),
+        .SetOperation { left, right, .. } => {
+            collect_ctes_set_expr(left.view(), mut seen, mut out)
+            collect_ctes_set_expr(right.view(), mut seen, mut out)
+        },
+        .Values(_) => {},
+    }
+}
+
+priv fn collect_ctes_select(s: Select, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    for i in 0u64..s.from.len() {
+        collect_ctes_twj(s.from[i], mut seen, mut out)
+    }
+}
+
+priv fn collect_ctes_twj(twj: TableWithJoins, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    collect_ctes_tf(twj.relation, mut seen, mut out)
+    for i in 0u64..twj.joins.len() {
+        collect_ctes_tf(twj.joins[i].relation, mut seen, mut out)
+    }
+}
+
+priv fn collect_ctes_tf(tf: TableFactor, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    match tf {
+        .Table { .. } => {},
+        .Derived { subquery, .. } => collect_ctes_query(subquery.view(), mut seen, mut out),
+        .NestedJoin(twj) => collect_ctes_twj(twj.view(), mut seen, mut out),
+    }
+}
+
+priv fn collect_ctes_stmt(stmt: Statement, mut seen: std.BTreeSet<str>, mut out: Vec<str>) {
+    match stmt {
+        .Query(q) => collect_ctes_query(q.view(), mut seen, mut out),
+        .Insert(ins) => {
+            if ins.with is .Some(w) {
+                collect_ctes_with(w, mut seen, mut out)
+            }
+            if ins.source is .Query(q) {
+                collect_ctes_query(q.view(), mut seen, mut out)
+            }
+        },
+        .Update(upd) => {
+            if upd.with is .Some(w) {
+                collect_ctes_with(w, mut seen, mut out)
+            }
+        },
+        .Delete(del) => {
+            if del.with is .Some(w) {
+                collect_ctes_with(w, mut seen, mut out)
+            }
+        },
+        .CreateTable(ct) => {
+            if ct.query is .Some(q) {
+                collect_ctes_query(q.view(), mut seen, mut out)
+            }
+        },
+        .CreateView(cv) => collect_ctes_query(cv.query.view(), mut seen, mut out),
+        .Explain(ex) => collect_ctes_stmt(ex.statement.view(), mut seen, mut out),
+        _ => {},
+    }
+}
+
+/// Extract all unique CTE names defined in `WITH` clauses of `stmt`.
+pub fn extract_cte_names(stmt: Statement) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    collect_ctes_stmt(stmt, mut seen, mut out)
+    out
+}
+
+/// Extract all unique backing table names referenced in `stmt` (in encounter order),
+/// excluding CTE names defined within `stmt`.
+pub fn extract_tables(stmt: Statement) -> Vec<str> {
+    let cte_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let ctes: Vec<str> = []
+    collect_ctes_stmt(stmt, mut cte_set, mut ctes)
+
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    visit_relations(stmt) { name =>
+        let formatted: str = name.to_sql()
+        let key: str = to_ascii_upper(formatted)
+        let is_cte: bool = name.parts.len() == 1u64 && cte_set.contains(to_ascii_upper(name.parts[0].value))
+        if !is_cte && seen.insert(key) {
+            out.push(formatted)
+        }
+    }
+    out
+}
+
+/// Return `true` if `stmt` contains any `SELECT *` or `SELECT table.*` projection.
+/// Function wildcards like `COUNT(*)` are intentionally not flagged.
+pub fn has_select_star(stmt: Statement) -> bool {
+    let found: bool = false
+    visit_selects(stmt) { sel =>
+        if !found {
+            for i in 0u64..sel.projection.len() {
+                if sel.projection[i] is .Wildcard | .QualifiedWildcard(_) {
+                    found = true
+                    break
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Return `true` if `stmt` is a `DELETE` (or `EXPLAIN DELETE`) without a `WHERE` clause.
+pub fn has_unfiltered_delete(stmt: Statement) -> bool {
+    match stmt {
+        .Delete(del) => del.selection is .None,
+        .Explain(ex) => has_unfiltered_delete(ex.statement.view()),
+        _ => false,
+    }
+}
+
+/// Return `true` if `stmt` is an `UPDATE` (or `EXPLAIN UPDATE`) without a `WHERE` clause.
+pub fn has_unfiltered_update(stmt: Statement) -> bool {
+    match stmt {
+        .Update(upd) => upd.selection is .None,
+        .Explain(ex) => has_unfiltered_update(ex.statement.view()),
+        _ => false,
+    }
+}
+
+/// Return `true` if `stmt` performs a full-table `DELETE` or `UPDATE` without `WHERE`.
+pub fn has_unfiltered_dml(stmt: Statement) -> bool {
+    has_unfiltered_delete(stmt) || has_unfiltered_update(stmt)
+}
+
+/// Extract all bind placeholders (`?`, `?1`, `$1`, `:name`, `@name`) in encounter order.
+pub fn extract_placeholders(stmt: Statement) -> Vec<str> {
+    let out: Vec<str> = []
+    visit_expressions(stmt) { expr =>
+        if expr is .Value(v) {
+            if v is .Placeholder(ph) {
+                out.push(ph.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Run all static analyses on `stmt` and return a structured `AnalysisReport`.
+pub fn analyze(stmt: Statement) -> AnalysisReport {
+    AnalysisReport {
+        kind: stmt.kind(),
+        tables: extract_tables(stmt),
+        cte_names: extract_cte_names(stmt),
+        placeholders: extract_placeholders(stmt),
+        has_select_star: has_select_star(stmt),
+        unfiltered_update: has_unfiltered_update(stmt),
+        unfiltered_delete: has_unfiltered_delete(stmt),
+    }
+}

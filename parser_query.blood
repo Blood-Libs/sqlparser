@@ -1,0 +1,597 @@
+/// Query, CTE, SELECT, JOIN, WINDOW, set operation, ORDER BY, LIMIT/OFFSET, and FOR UPDATE parser.
+namespace sqlparser
+
+/// Parse a complete SQL query (`WITH`, `SetExpr`, `ORDER BY`, `LIMIT`, `OFFSET`, `FOR UPDATE`).
+pub fn Parser.parse_query(mut p: Parser) -> Query fails { Error } {
+    p_enter(mut p)?
+    defer p_leave(mut p)
+
+    let with: Option<With> = if p.parse_keyword(.With) {
+        .Some(p_parse_with(mut p)?)
+    } else {
+        .None
+    }
+    p_parse_query_with(mut p, with)?
+}
+
+priv fn p_parse_query_with(mut p: Parser, move with: Option<With>) -> Query fails { Error } {
+    let body: SetExpr = p.parse_query_body(0u8)?
+
+    let order_by: Vec<OrderByExpr> = if p_parse_keywords2(mut p, .Order, .By) {
+        p_parse_order_by_expr_list(mut p)?
+    } else {
+        []
+    }
+
+    let limit: Option<Expr> = .None
+    let offset: Option<Expr> = .None
+
+    // Allow `LIMIT` and `OFFSET` in either order, plus MySQL/SQLite `LIMIT offset, count` and ANSI `FETCH`.
+    while true {
+        if p.parse_keyword(.Limit) {
+            if p.parse_keyword(.All) {
+                limit = .None
+            } else {
+                let first: Expr = p.parse_expr()?
+                if p.dialect.supports_limit_comma() && p.consume_token(.Comma) {
+                    let count: Expr = p.parse_expr()?
+                    offset = .Some(move first)
+                    limit = .Some(move count)
+                } else {
+                    limit = .Some(move first)
+                }
+            }
+        } else if p.parse_keyword(.Offset) {
+            let off: Expr = p.parse_expr()?
+            let _ = p.parse_keyword(.Row) || p.parse_keyword(.Rows)
+            offset = .Some(move off)
+        } else if p.parse_keyword(.Fetch) {
+            let _ = p.parse_keyword(.First) || p.parse_keyword(.Next)
+            let cnt: Expr = p.parse_expr()?
+            let _ = p.parse_keyword(.Row) || p.parse_keyword(.Rows)
+            let _ = p.parse_keyword(.Only)
+            limit = .Some(move cnt)
+        } else {
+            break
+        }
+    }
+
+    let locks: Vec<LockClause> = []
+    while p.peek_keyword(.For) && (p.peek_nth_keyword(1u64, .Update) || p.peek_nth_keyword(1u64, .Share)) {
+        locks.push(p.parse_lock_clause()?)
+    }
+
+    Query {
+        with,
+        body: Box.new(move body),
+        order_by,
+        limit,
+        offset,
+        locks,
+    }
+}
+
+priv fn p_parse_with(mut p: Parser) -> With fails { Error } {
+    let recursive: bool = p.parse_keyword(.Recursive)
+    let cte_tables: Vec<Cte> = []
+    while true {
+        cte_tables.push(p.parse_cte()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    With { recursive, cte_tables }
+}
+
+priv fn Parser.parse_cte(mut p: Parser) -> Cte fails { Error } {
+    let name: Ident = p.parse_identifier()?
+    let columns: Vec<Ident> = if p.peek_token() is .LParen {
+        p.parse_parenthesized_ident_list()?
+    } else {
+        []
+    }
+    p.expect_keyword(.As)?
+    let materialized: Option<bool> = if p.parse_keyword(.Materialized) {
+        .Some(true)
+    } else if p_parse_keywords2(mut p, .Not, .Materialized) {
+        .Some(false)
+    } else {
+        .None
+    }
+    p.expect_token(.LParen)?
+    let query: Query = p.parse_query()?
+    p.expect_token(.RParen)?
+    Cte {
+        alias: TableAlias { name, columns },
+        query: Box.new(move query),
+        materialized,
+    }
+}
+
+priv fn Parser.peek_set_op_prec(p: Parser) -> u8 {
+    if p.peek_keyword(.Intersect) {
+        20u8
+    } else if p.peek_keyword(.Union) || p.peek_keyword(.Except) {
+        10u8
+    } else {
+        0u8
+    }
+}
+
+priv fn Parser.parse_query_body(mut p: Parser, precedence: u8) -> SetExpr fails { Error } {
+    let expr: SetExpr = if p.peek_keyword(.Select) {
+        .Select(Box.new(p.parse_select()?))
+    } else if p.peek_keyword(.Values) {
+        .Values(p.parse_values()?)
+    } else if p.consume_token(.LParen) {
+        let q: Query = p.parse_query()?
+        p.expect_token(.RParen)?
+        .Query(Box.new(move q))
+    } else {
+        fail Error.parser("expected SELECT, VALUES, or parenthesized subquery", p.peek_span())
+    }
+
+    while true {
+        let next_prec: u8 = p.peek_set_op_prec()
+        if precedence >= next_prec {
+            break
+        }
+        let op: SetOperator = if p.parse_keyword(.Union) {
+            .Union
+        } else if p.parse_keyword(.Intersect) {
+            .Intersect
+        } else if p.parse_keyword(.Except) {
+            .Except
+        } else {
+            break
+        }
+        let quantifier: SetQuantifier = if p.parse_keyword(.All) {
+            .All
+        } else if p.parse_keyword(.Distinct) {
+            .Distinct
+        } else {
+            .None
+        }
+        let rhs: SetExpr = p.parse_query_body(next_prec)?
+        expr = .SetOperation {
+            op,
+            set_quantifier: quantifier,
+            left: Box.new(move expr),
+            right: Box.new(move rhs),
+        }
+    }
+    expr
+}
+
+priv fn Parser.parse_values(mut p: Parser) -> Vec<Vec<Expr>> fails { Error } {
+    p.expect_keyword(.Values)?
+    let rows: Vec<Vec<Expr>> = []
+    while true {
+        p.expect_token(.LParen)?
+        let row: Vec<Expr> = []
+        if !p.consume_token(.RParen) {
+            while true {
+                row.push(p.parse_expr()?)
+                if !p.consume_token(.Comma) {
+                    break
+                }
+            }
+            p.expect_token(.RParen)?
+        }
+        rows.push(move row)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    rows
+}
+
+priv fn Parser.parse_select(mut p: Parser) -> Select fails { Error } {
+    p.expect_keyword(.Select)?
+
+    let distinct: Option<Distinct> = if p.parse_keyword(.Distinct) {
+        if p.parse_keyword(.On) {
+            p.expect_token(.LParen)?
+            let on_exprs: Vec<Expr> = p.parse_expr_list()?
+            p.expect_token(.RParen)?
+            .Some(.On(on_exprs))
+        } else {
+            .Some(.Distinct)
+        }
+    } else {
+        let _ = p.parse_keyword(.All)
+        .None
+    }
+
+    let projection: Vec<SelectItem> = p_parse_select_items(mut p)?
+
+    let from: Vec<TableWithJoins> = if p.parse_keyword(.From) {
+        p_parse_from_list(mut p)?
+    } else {
+        []
+    }
+
+    let selection: Option<Expr> = if p.parse_keyword(.Where) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+
+    let group_by: GroupByExpr = if p_parse_keywords2(mut p, .Group, .By) {
+        if p.parse_keyword(.All) {
+            .All
+        } else {
+            .Expressions(p.parse_expr_list()?)
+        }
+    } else {
+        .Expressions([])
+    }
+
+    let having: Option<Expr> = if p.parse_keyword(.Having) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+
+    let named_window: Vec<NamedWindowDefinition> = if p.parse_keyword(.Window) {
+        p.parse_named_window_list()?
+    } else {
+        []
+    }
+
+    let qualify: Option<Expr> = if p.dialect.supports_qualify() && p.parse_keyword(.Qualify) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+
+    Select {
+        distinct,
+        projection,
+        from,
+        selection,
+        group_by,
+        having,
+        named_window,
+        qualify,
+    }
+}
+
+priv fn Parser.parse_expr_list(mut p: Parser) -> Vec<Expr> fails { Error } {
+    let list: Vec<Expr> = []
+    while true {
+        list.push(p.parse_expr()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    list
+}
+
+priv fn p_parse_select_items(mut p: Parser) -> Vec<SelectItem> fails { Error } {
+    let items: Vec<SelectItem> = []
+    while true {
+        items.push(p.parse_select_item()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    items
+}
+
+priv fn Parser.parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
+    if p.consume_token(.Mul) {
+        return .Wildcard
+    }
+    let expr: Expr = p.parse_expr()?
+    // Check for `tbl.*` or `schema.tbl.*`
+    if p.peek_token() is .Period && p.peek_nth_token(1u64) is .Mul {
+        let _ = p.next_token()
+        let _ = p.next_token()
+        match expr {
+            .Identifier(id) => return .QualifiedWildcard(ObjectName { parts: [move id] }),
+            .CompoundIdentifier(parts) => return .QualifiedWildcard(ObjectName { parts }),
+            _ => fail Error.parser("invalid qualified wildcard target", p.peek_span()),
+        }
+    }
+    if p.parse_keyword(.As) {
+        let alias: Ident = p.parse_identifier()?
+        return .ExprWithAlias { expr, alias }
+    }
+    if p.peek_token() is .Word(w) {
+        if (w.quote_style is .Some(_)) || !is_reserved_for_column_alias(w.keyword) {
+            let alias: Ident = p.parse_identifier()?
+            return .ExprWithAlias { expr, alias }
+        }
+    }
+    .UnnamedExpr(expr)
+}
+
+priv fn p_parse_from_list(mut p: Parser) -> Vec<TableWithJoins> fails { Error } {
+    let list: Vec<TableWithJoins> = []
+    while true {
+        list.push(p_parse_table_and_joins(mut p)?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    list
+}
+
+priv fn p_parse_table_and_joins(mut p: Parser) -> TableWithJoins fails { Error } {
+    let relation: TableFactor = p.parse_table_factor()?
+    let joins: Vec<Join> = []
+    while true {
+        let opt_join: Option<Join> = p.parse_join()?
+        if opt_join is .Some(j) {
+            joins.push(move j)
+        } else {
+            break
+        }
+    }
+    TableWithJoins { relation, joins }
+}
+
+priv fn Parser.parse_optional_table_alias(mut p: Parser) -> Option<TableAlias> fails { Error } {
+    let has_as: bool = p.parse_keyword(.As)
+    let name: Ident = if has_as {
+        p.parse_identifier()?
+    } else if p.peek_token() is .Word(w) {
+        if (w.quote_style is .Some(_)) || !is_reserved_for_table_alias(w.keyword) {
+            p.parse_identifier()?
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let columns: Vec<Ident> = if p.peek_token() is .LParen {
+        p.parse_parenthesized_ident_list()?
+    } else {
+        []
+    }
+    .Some(TableAlias { name, columns })
+}
+
+priv fn Parser.parse_table_factor(mut p: Parser) -> TableFactor fails { Error } {
+    let lateral: bool = p.parse_keyword(.Lateral)
+    if p.consume_token(.LParen) {
+        if p.peek_keyword(.Select) || p.peek_keyword(.With) || p.peek_keyword(.Values) || p.peek_token() is .LParen {
+            // Distinguish derived subquery `(SELECT ...)` from nested join `(a JOIN b ...)`
+            let saved: u64 = p.pos
+            let is_subq: bool = p.peek_keyword(.Select) || p.peek_keyword(.With) || p.peek_keyword(.Values)
+            if is_subq {
+                let q: Query = p.parse_query()?
+                p.expect_token(.RParen)?
+                let alias: Option<TableAlias> = p.parse_optional_table_alias()?
+                return .Derived { lateral, subquery: Box.new(move q), alias }
+            }
+            // Could be `((SELECT ...))` or `(a JOIN b ON ...)`
+            let nested: TableWithJoins = p_parse_table_and_joins(mut p)?
+            p.expect_token(.RParen)?
+            let _ = saved
+            return .NestedJoin(Box.new(move nested))
+        }
+        let nested: TableWithJoins = p_parse_table_and_joins(mut p)?
+        p.expect_token(.RParen)?
+        return .NestedJoin(Box.new(move nested))
+    }
+    if lateral {
+        fail Error.parser("expected subquery after LATERAL", p.peek_span())
+    }
+    if p.peek_token() is .Word(w) && (w.quote_style is .None) && is_reserved_for_table_alias(w.keyword) {
+        fail Error.parser("expected table name, found keyword", p.peek_span())
+    }
+    let name: ObjectName = p.parse_object_name()?
+    let alias: Option<TableAlias> = p.parse_optional_table_alias()?
+    .Table { name, alias }
+}
+
+priv fn Parser.parse_join_constraint(mut p: Parser) -> JoinConstraint fails { Error } {
+    if p.parse_keyword(.On) {
+        .On(p.parse_expr()?)
+    } else if p.parse_keyword(.Using) {
+        .Using(p.parse_parenthesized_ident_list()?)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.parse_join(mut p: Parser) -> Option<Join> fails { Error } {
+    if p.parse_keyword(.Cross) {
+        p.expect_keyword(.Join)?
+        let rel: TableFactor = p.parse_table_factor()?
+        return .Some(Join { relation: rel, join_operator: .CrossJoin })
+    }
+    if p.parse_keyword(.Natural) {
+        let op: JoinOperator = if p.parse_keyword(.Left) {
+            let _ = p.parse_keyword(.Outer)
+            p.expect_keyword(.Join)?
+            .NaturalLeftOuter
+        } else if p.parse_keyword(.Right) {
+            let _ = p.parse_keyword(.Outer)
+            p.expect_keyword(.Join)?
+            .NaturalRightOuter
+        } else if p.parse_keyword(.Full) {
+            let _ = p.parse_keyword(.Outer)
+            p.expect_keyword(.Join)?
+            .NaturalFullOuter
+        } else {
+            let _ = p.parse_keyword(.Inner)
+            p.expect_keyword(.Join)?
+            .NaturalInner
+        }
+        let rel: TableFactor = p.parse_table_factor()?
+        return .Some(Join { relation: rel, join_operator: op })
+    }
+    if p.parse_keyword(.Join) {
+        let rel: TableFactor = p.parse_table_factor()?
+        let c: JoinConstraint = p.parse_join_constraint()?
+        return .Some(Join { relation: rel, join_operator: .Join(c) })
+    }
+    if p.parse_keyword(.Inner) {
+        p.expect_keyword(.Join)?
+        let rel: TableFactor = p.parse_table_factor()?
+        let c: JoinConstraint = p.parse_join_constraint()?
+        return .Some(Join { relation: rel, join_operator: .Inner(c) })
+    }
+    if p.parse_keyword(.Left) {
+        let _ = p.parse_keyword(.Outer)
+        p.expect_keyword(.Join)?
+        let rel: TableFactor = p.parse_table_factor()?
+        let c: JoinConstraint = p.parse_join_constraint()?
+        return .Some(Join { relation: rel, join_operator: .LeftOuter(c) })
+    }
+    if p.parse_keyword(.Right) {
+        let _ = p.parse_keyword(.Outer)
+        p.expect_keyword(.Join)?
+        let rel: TableFactor = p.parse_table_factor()?
+        let c: JoinConstraint = p.parse_join_constraint()?
+        return .Some(Join { relation: rel, join_operator: .RightOuter(c) })
+    }
+    if p.parse_keyword(.Full) {
+        let _ = p.parse_keyword(.Outer)
+        p.expect_keyword(.Join)?
+        let rel: TableFactor = p.parse_table_factor()?
+        let c: JoinConstraint = p.parse_join_constraint()?
+        return .Some(Join { relation: rel, join_operator: .FullOuter(c) })
+    }
+    .None
+}
+
+priv fn Parser.parse_order_by_expr(mut p: Parser) -> OrderByExpr fails { Error } {
+    let expr: Expr = p.parse_expr()?
+    let asc: Option<bool> = if p.parse_keyword(.Asc) {
+        .Some(true)
+    } else if p.parse_keyword(.Desc) {
+        .Some(false)
+    } else {
+        .None
+    }
+    let nulls_first: Option<bool> = if p_parse_keywords2(mut p, .Nulls, .First) {
+        .Some(true)
+    } else if p_parse_keywords2(mut p, .Nulls, .Last) {
+        .Some(false)
+    } else {
+        .None
+    }
+    OrderByExpr { expr, asc, nulls_first }
+}
+
+priv fn p_parse_order_by_expr_list(mut p: Parser) -> Vec<OrderByExpr> fails { Error } {
+    let list: Vec<OrderByExpr> = []
+    while true {
+        list.push(p.parse_order_by_expr()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    list
+}
+
+priv fn Parser.parse_named_window_list(mut p: Parser) -> Vec<NamedWindowDefinition> fails { Error } {
+    let list: Vec<NamedWindowDefinition> = []
+    while true {
+        let name: Ident = p.parse_identifier()?
+        p.expect_keyword(.As)?
+        let spec: WindowSpec = p_parse_window_spec(mut p)?
+        list.push(NamedWindowDefinition { name, spec })
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    list
+}
+
+priv fn p_parse_window_spec(mut p: Parser) -> WindowSpec fails { Error } {
+    p.expect_token(.LParen)?
+    let window_name: Option<Ident> = if p.peek_token() is .Word(w) {
+        if !(w.keyword is .Partition | .Order | .Rows | .Range | .Groups) {
+            .Some(p.parse_identifier()?)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let partition_by: Vec<Expr> = if p_parse_keywords2(mut p, .Partition, .By) {
+        p.parse_expr_list()?
+    } else {
+        []
+    }
+    let order_by: Vec<OrderByExpr> = if p_parse_keywords2(mut p, .Order, .By) {
+        p_parse_order_by_expr_list(mut p)?
+    } else {
+        []
+    }
+    let window_frame: Option<WindowFrame> = if p.peek_keyword(.Rows) || p.peek_keyword(.Range) || p.peek_keyword(.Groups) {
+        .Some(p.parse_window_frame()?)
+    } else {
+        .None
+    }
+    p.expect_token(.RParen)?
+    WindowSpec { window_name, partition_by, order_by, window_frame }
+}
+
+priv fn Parser.parse_window_frame(mut p: Parser) -> WindowFrame fails { Error } {
+    let units: WindowFrameUnits = if p.parse_keyword(.Rows) {
+        .Rows
+    } else if p.parse_keyword(.Range) {
+        .Range
+    } else {
+        p.expect_keyword(.Groups)?
+        .Groups
+    }
+    if p.parse_keyword(.Between) {
+        let start_bound: WindowFrameBound = p.parse_window_frame_bound()?
+        p.expect_keyword(.And)?
+        let end_bound: WindowFrameBound = p.parse_window_frame_bound()?
+        WindowFrame { units, start_bound, end_bound: .Some(end_bound) }
+    } else {
+        let start_bound: WindowFrameBound = p.parse_window_frame_bound()?
+        WindowFrame { units, start_bound, end_bound: .None }
+    }
+}
+
+priv fn Parser.parse_window_frame_bound(mut p: Parser) -> WindowFrameBound fails { Error } {
+    if p_parse_keywords2(mut p, .Current, .Row) {
+        return .CurrentRow
+    }
+    if p.parse_keyword(.Unbounded) {
+        if p.parse_keyword(.Preceding) {
+            return .Preceding(.None)
+        }
+        p.expect_keyword(.Following)?
+        return .Following(.None)
+    }
+    let expr: Expr = p.parse_expr()?
+    if p.parse_keyword(.Preceding) {
+        .Preceding(.Some(Box.new(move expr)))
+    } else {
+        p.expect_keyword(.Following)?
+        .Following(.Some(Box.new(move expr)))
+    }
+}
+
+priv fn Parser.parse_lock_clause(mut p: Parser) -> LockClause fails { Error } {
+    p.expect_keyword(.For)?
+    let lock_type: LockType = if p.parse_keyword(.Update) {
+        .Update
+    } else {
+        p.expect_keyword(.Share)?
+        .Share
+    }
+    let of: Option<ObjectName> = if p.parse_keyword(.Of) {
+        .Some(p.parse_object_name()?)
+    } else {
+        .None
+    }
+    let nonblock: Option<NonBlock> = if p.parse_keyword(.Nowait) {
+        .Some(.Nowait)
+    } else if p_parse_keywords2(mut p, .Skip, .Locked) {
+        .Some(.SkipLocked)
+    } else {
+        .None
+    }
+    LockClause { lock_type, of, nonblock }
+}

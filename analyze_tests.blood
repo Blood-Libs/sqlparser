@@ -1,0 +1,99 @@
+/// AST visitor and static analysis utility tests.
+namespace sqlparser
+
+test "analyze extract tables excludes ctes and deduplicates" {
+    let sql: str = r"WITH recent_orders AS (SELECT user_id, amount FROM public.orders WHERE created_at > $1) SELECT u.id, r.amount FROM public.users AS u JOIN recent_orders AS r ON u.id = r.user_id LEFT JOIN public.orders AS o2 ON o2.user_id = u.id WHERE u.org_id IN (SELECT id FROM orgs)"
+    let stmt: Statement = parse_statement(.PostgreSql, sql)?
+    let tables: Vec<str> = extract_tables(stmt)
+    assert tables.len() == 3u64
+    assert tables[0] == "public.orders"
+    assert tables[1] == "public.users"
+    assert tables[2] == "orgs"
+
+    let ctes: Vec<str> = extract_cte_names(stmt)
+    assert ctes.len() == 1u64
+    assert ctes[0] == "recent_orders"
+}
+
+test "analyze select star detection distinguishes count star" {
+    let s1: Statement = parse_statement(.Ansi, "SELECT * FROM users")?
+    assert has_select_star(s1)
+
+    let s2: Statement = parse_statement(.Ansi, "SELECT u.* FROM users AS u")?
+    assert has_select_star(s2)
+
+    let s3: Statement = parse_statement(.Ansi, "SELECT id FROM (SELECT * FROM users) AS sub")?
+    assert has_select_star(s3)
+
+    let s4: Statement = parse_statement(.Ansi, "CREATE VIEW v AS SELECT * FROM users")?
+    assert has_select_star(s4)
+
+    let s5: Statement = parse_statement(.Ansi, "SELECT COUNT(*), id FROM users GROUP BY id")?
+    assert !has_select_star(s5)
+
+    let s6: Statement = parse_statement(.Ansi, "SELECT id, name FROM users")?
+    assert !has_select_star(s6)
+}
+
+test "analyze unfiltered delete and update detection" {
+    let d_bad: Statement = parse_statement(.PostgreSql, "DELETE FROM sessions")?
+    assert has_unfiltered_delete(d_bad)
+    assert !has_unfiltered_update(d_bad)
+    assert has_unfiltered_dml(d_bad)
+
+    let d_ok: Statement = parse_statement(.PostgreSql, r"DELETE FROM sessions WHERE id = $1")?
+    assert !has_unfiltered_delete(d_ok)
+    assert !has_unfiltered_dml(d_ok)
+
+    let u_bad: Statement = parse_statement(.PostgreSql, "UPDATE users SET active = false")?
+    assert has_unfiltered_update(u_bad)
+    assert !has_unfiltered_delete(u_bad)
+    assert has_unfiltered_dml(u_bad)
+
+    let u_ok: Statement = parse_statement(.PostgreSql, r"UPDATE users SET active = false WHERE id = $1")?
+    assert !has_unfiltered_update(u_ok)
+    assert !has_unfiltered_dml(u_ok)
+
+    let ex_bad: Statement = parse_statement(.PostgreSql, "EXPLAIN ANALYZE DELETE FROM logs")?
+    assert has_unfiltered_delete(ex_bad)
+    assert has_unfiltered_dml(ex_bad)
+}
+
+test "analyze extract placeholders across clauses" {
+    let sql: str = r"WITH filtered AS (SELECT id FROM items WHERE price >= $1) INSERT INTO cart (user_id, item_id, qty) SELECT $2, id, :qty FROM filtered LIMIT $3 OFFSET $4 ON CONFLICT (user_id, item_id) DO UPDATE SET qty = cart.qty + $5 RETURNING id"
+    let stmt: Statement = parse_statement(.PostgreSql, sql)?
+    let phs: Vec<str> = extract_placeholders(stmt)
+    assert phs.len() == 6u64
+    assert phs[0] == r"$1"
+    assert phs[1] == r"$2"
+    assert phs[2] == ":qty"
+    assert phs[3] == r"$3"
+    assert phs[4] == r"$4"
+    assert phs[5] == r"$5"
+}
+
+test "analyze full report and custom visitors" {
+    let sql: str = "UPDATE accounts SET balance = balance - ? WHERE id = ? AND status = :status"
+    let stmt: Statement = parse_statement(.Sqlite, sql)?
+    let rep: AnalysisReport = analyze(stmt)
+    assert rep.kind == .Update
+    assert rep.tables.len() == 1u64
+    assert rep.tables[0] == "accounts"
+    assert rep.cte_names.is_empty()
+    assert rep.placeholders.len() == 3u64
+    assert rep.placeholders[0] == "?"
+    assert rep.placeholders[1] == "?"
+    assert rep.placeholders[2] == ":status"
+    assert !rep.has_select_star
+    assert !rep.unfiltered_update
+    assert !rep.unfiltered_delete
+
+    // Custom visitor counting BinaryOp nodes
+    let bin_ops: u64 = 0u64
+    visit_expressions(stmt) { e =>
+        if e is .BinaryOp { .. } {
+            bin_ops += 1u64
+        }
+    }
+    assert bin_ops == 4u64
+}

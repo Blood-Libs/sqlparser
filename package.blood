@@ -1,0 +1,9 @@
+/// `sqlparser`: multi-dialect SQL lexer, Pratt + recursive-descent parser, AST,
+/// canonical round-trip SQL formatter, and AST analysis/visitor utilities in pure Blood.
+/// Ported independently from `apache/datafusion-sqlparser-rs` (Apache-2.0).
+Package {
+    name: "sqlparser"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

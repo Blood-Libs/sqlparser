@@ -1,0 +1,153 @@
+/// Pratt expression parser and round-trip (`verified_stmt`) tests.
+namespace sqlparser
+
+/// Parse `sql`, verify `to_sql() == sql`, and verify re-parsing produces an identical AST.
+pub fn verified_stmt(dialect: Dialect, sql: str) -> Statement needs { std.test.Asserts } fails { Error } {
+    let stmt: Statement = try { parse_statement(dialect, sql)? } catch {
+        e => {
+            std.test.fail_msg("${dialect.name()} parse fail on [$sql]: $e")
+            fail e
+        }
+    }
+    let rendered: str = stmt.to_sql()
+    std.test.assert_eq("${dialect.name()} round-trip SQL", rendered, sql)
+    let reparsed: Statement = try { parse_statement(dialect, rendered)? } catch {
+        e => {
+            std.test.fail_msg("${dialect.name()} reparse fail on [$rendered]: $e")
+            fail e
+        }
+    }
+    assert reparsed == stmt
+    stmt
+}
+
+/// Parse `sql`, verify `to_sql() == canonical`, and verify re-parsing `canonical` produces an identical AST.
+pub fn verified_stmt_canonical(dialect: Dialect, sql: str, canonical: str) -> Statement needs { std.test.Asserts } fails { Error } {
+    let stmt: Statement = try { parse_statement(dialect, sql)? } catch {
+        e => {
+            std.test.fail_msg("${dialect.name()} parse fail on [$sql]: $e")
+            fail e
+        }
+    }
+    let rendered: str = stmt.to_sql()
+    std.test.assert_eq("${dialect.name()} canonical SQL", rendered, canonical)
+    let reparsed: Statement = try { parse_statement(dialect, canonical)? } catch {
+        e => {
+            std.test.fail_msg("${dialect.name()} reparse fail on [$canonical]: $e")
+            fail e
+        }
+    }
+    assert reparsed == stmt
+    stmt
+}
+
+/// Verify round-trip across Generic, ANSI, PostgreSQL, SQLite, and MySQL dialects.
+pub fn verified_all_dialects(sql: str) -> Statement needs { std.test.Asserts } fails { Error } {
+    let s1: Statement = verified_stmt(.Generic, sql)?
+    let s2: Statement = verified_stmt(.Ansi, sql)?
+    let s3: Statement = verified_stmt(.PostgreSql, sql)?
+    let s4: Statement = verified_stmt(.Sqlite, sql)?
+    let s5: Statement = verified_stmt(.MySql, sql)?
+    assert s1 == s2
+    assert s2 == s3
+    assert s3 == s4
+    assert s4 == s5
+    s1
+}
+
+test "expr arithmetic and logical precedence" {
+    let e1: Expr = parse_expr(.Ansi, "1 + 2 * 3")?
+    assert e1 is .BinaryOp { op: .Plus, right, .. } && right.view() is .BinaryOp { op: .Multiply, .. }
+    assert e1.to_sql() == "1 + 2 * 3"
+
+    let e2: Expr = parse_expr(.Ansi, "(1 + 2) * 3")?
+    assert e2 is .BinaryOp { op: .Multiply, left, .. } && left.view() is .Nested(_)
+    assert e2.to_sql() == "(1 + 2) * 3"
+
+    let e3: Expr = parse_expr(.Ansi, "a OR b AND c")?
+    assert e3 is .BinaryOp { op: .Or, right, .. } && right.view() is .BinaryOp { op: .And, .. }
+
+    let e4: Expr = parse_expr(.Ansi, "NOT a AND b")?
+    assert e4 is .BinaryOp { op: .And, left, .. } && left.view() is .UnaryOp { op: .Not, .. }
+
+    let e5: Expr = parse_expr(.Ansi, "NOT (a AND b)")?
+    assert e5 is .UnaryOp { op: .Not, expr } && expr.view() is .Nested(_)
+
+    let e6: Expr = parse_expr(.Ansi, "-a + b * -c")?
+    assert e6 is .BinaryOp { op: .Plus, left, right }
+        && left.view() is .UnaryOp { op: .Minus, .. }
+        && right.view() is .BinaryOp { op: .Multiply, .. }
+}
+
+test "expr is null true false unknown distinct from" {
+    let _ = verified_all_dialects("SELECT a IS NULL, b IS NOT NULL, c IS TRUE, d IS NOT TRUE, e IS FALSE, f IS NOT FALSE")?
+    let _ = verified_all_dialects("SELECT a IS UNKNOWN, b IS NOT UNKNOWN")?
+    let _ = verified_all_dialects("SELECT a IS DISTINCT FROM b, c IS NOT DISTINCT FROM d")?
+}
+
+test "expr in list and in subquery" {
+    let _ = verified_all_dialects("SELECT * FROM users WHERE id IN (1, 2, 3)")?
+    let _ = verified_all_dialects("SELECT * FROM users WHERE id NOT IN (4, 5)")?
+    let _ = verified_all_dialects("SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)")?
+    let _ = verified_all_dialects("SELECT * FROM users WHERE id NOT IN (SELECT user_id FROM banned)")?
+    let _ = verified_stmt(.Sqlite, "SELECT * FROM users WHERE id IN ()")?
+}
+
+test "expr between like ilike similar to escape" {
+    let _ = verified_all_dialects("SELECT * FROM items WHERE price BETWEEN 10 AND 50 AND qty NOT BETWEEN 0 AND 1")?
+    let _ = verified_all_dialects("SELECT * FROM users WHERE name LIKE 'Al%' AND email NOT LIKE '%spam%'")?
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM users WHERE name LIKE 'a\\_b%' ESCAPE '\\'")?
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM users WHERE name ILIKE '%alice%' AND bio NOT ILIKE '%bot%'")?
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM logs WHERE msg SIMILAR TO '(err|warn)%' AND tag NOT SIMILAR TO 'tmp%'")?
+}
+
+test "expr exists and case" {
+    let _ = verified_all_dialects("SELECT name FROM users WHERE EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id)")?
+    let _ = verified_all_dialects("SELECT name FROM users WHERE NOT EXISTS (SELECT 1 FROM bans WHERE bans.user_id = users.id)")?
+    let _ = verified_all_dialects("SELECT CASE WHEN score >= 90 THEN 'A' WHEN score >= 80 THEN 'B' ELSE 'C' END AS grade FROM scores")?
+    let _ = verified_all_dialects("SELECT CASE status WHEN 1 THEN 'open' WHEN 2 THEN 'closed' END FROM tickets")?
+}
+
+test "expr cast and postgres double colon cast" {
+    let _ = verified_all_dialects("SELECT CAST(x AS INTEGER), CAST(price AS DECIMAL(10, 2)), CAST(name AS VARCHAR(100)) FROM t")?
+    let _ = verified_stmt(.PostgreSql, "SELECT x::INT, payload::JSONB, tags::TEXT[], '2026-01-01'::DATE, (a + b)::NUMERIC(12, 4) FROM t")?
+    let e: Expr = parse_expr(.PostgreSql, "x::INT::TEXT")?
+    assert e.to_sql() == "x::INT::TEXT"
+    assert e is .Cast { pg_style: true, data_type: .Text, .. }
+}
+
+test "expr postgres json operators" {
+    let _ = verified_stmt(.PostgreSql, "SELECT data -> 'user' ->> 'name' FROM events")?
+    let _ = verified_stmt(.PostgreSql, "SELECT data #> '{a,b}', data #>> '{a,b}' FROM events")?
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM events WHERE data @> '{\"ok\":true}'::JSONB AND data <@ mask")?
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM events WHERE data ? 'key' AND data ?& ARRAY['a', 'b'] AND data ?| ARRAY['c', 'd']")?
+    let _ = verified_stmt(.PostgreSql, "SELECT data #- '{tmp,old}' FROM events")?
+    let e: Expr = parse_expr(.PostgreSql, "data -> 'a' ->> 'b'")?
+    assert e is .BinaryOp { op: .LongArrow, left, .. } && left.view() is .BinaryOp { op: .Arrow, .. }
+}
+
+test "expr tuples and arrays and subscripts" {
+    let _ = verified_all_dialects("SELECT * FROM events WHERE (created_at, id) < ('2026-01-01', 100)")?
+    let _ = verified_all_dialects("SELECT * FROM pairs WHERE (a, b) IN ((1, 2), (3, 4))")?
+    let _ = verified_all_dialects("SELECT * FROM pairs WHERE (a, b) IN (SELECT x, y FROM other)")?
+    let _ = verified_stmt(.PostgreSql, "SELECT ARRAY[1, 2, 3], ARRAY[], ARRAY(SELECT id FROM users), arr[1], matrix[1][2] FROM t")?
+    let _ = verified_stmt(.PostgreSql, "SELECT ARRAY['a', 'b']::TEXT[]")?
+}
+
+test "expr extract interval filter trim substring position collate at time zone" {
+    let _ = verified_all_dialects("SELECT EXTRACT(YEAR FROM created_at), EXTRACT(EPOCH FROM updated_at) FROM events")?
+    let _ = verified_all_dialects("SELECT created_at + INTERVAL '7 days', ts - INTERVAL '2' HOUR FROM events")?
+    let _ = verified_stmt(.PostgreSql, "SELECT COUNT(*) FILTER (WHERE active = true), SUM(total) FILTER (WHERE status = 'paid') FROM orders")?
+    let _ = verified_all_dialects("SELECT TRIM(BOTH ' ' FROM name), TRIM(LEADING '0' FROM code), SUBSTRING(name FROM 1 FOR 3), POSITION('a' IN name) FROM users")?
+    let _ = verified_stmt(.PostgreSql, "SELECT name COLLATE \"C\", created_at AT TIME ZONE 'UTC' FROM users")?
+    let _ = verified_all_dialects("SELECT DATE '2026-12-29', TIMESTAMP '2026-12-29 10:00:00'")?
+}
+
+test "expr quantified any some all and dialect operators" {
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM users WHERE id = ANY(ARRAY[1, 2, 3]) AND role <> ALL(SELECT role FROM blocked)")?
+    let _ = verified_stmt(.PostgreSql, "SELECT * FROM logs WHERE msg ~ '^err' AND msg ~* 'timeout' AND msg !~ 'ok' AND msg !~* 'skip' AND path ^@ '/api'")?
+    let _ = verified_stmt(.Sqlite, "SELECT * FROM files WHERE name GLOB '*.sql' AND path NOT GLOB '/tmp/*' AND body REGEXP '[0-9]+' AND doc MATCH 'blood'")?
+    let _ = verified_stmt_canonical(.Sqlite, "SELECT a ISNULL, b NOTNULL FROM t", "SELECT a IS NULL, b IS NOT NULL FROM t")?
+    let _ = verified_stmt(.MySql, "SELECT 10 DIV 3, a <=> b, !active, (a << 2) | (b >> 1) FROM t")?
+    let _ = verified_stmt_canonical(.MySql, "SELECT a && b FROM t", "SELECT a AND b FROM t")?
+}

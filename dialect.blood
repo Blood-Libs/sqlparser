@@ -1,0 +1,257 @@
+/// SQL dialect configuration and operator precedence table.
+namespace sqlparser
+
+/// Supported SQL dialects.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Generic
+    Ansi
+    PostgreSql
+    Sqlite
+    MySql
+}
+
+/// Operator precedence levels for Pratt expression parsing.
+@derive(Copy, Eq, Show)
+pub enum Precedence {
+    Or
+    Xor
+    And
+    UnaryNot
+    Is
+    Eq
+    Between
+    Like
+    Comparison
+    PgOther
+    Pipe
+    Caret
+    Ampersand
+    PlusMinus
+    MulDivMod
+    AtTimeZone
+    Collate
+    UnaryPlusMinus
+    Bracket
+    DoubleColon
+    Period
+}
+
+/// Human-readable dialect name.
+pub fn Dialect.name(d: Dialect) -> str {
+    match d {
+        .Generic => "Generic",
+        .Ansi => "ANSI",
+        .PostgreSql => "PostgreSQL",
+        .Sqlite => "SQLite",
+        .MySql => "MySQL",
+    }
+}
+
+/// Whether `b` begins a delimited (quoted) identifier in this dialect.
+pub fn Dialect.is_delimited_identifier_start(d: Dialect, b: u8) -> bool {
+    match d {
+        .Generic => b == '"' || b == '`',
+        .Ansi => b == '"',
+        .PostgreSql => b == '"',
+        .Sqlite => b == '"' || b == '`' || b == '[',
+        .MySql => b == '`',
+    }
+}
+
+/// Default identifier quote character for formatting in this dialect.
+pub fn Dialect.identifier_quote_style(d: Dialect) -> u8 {
+    match d {
+        .Generic => '"',
+        .Ansi => '"',
+        .PostgreSql => '"',
+        .Sqlite => '"',
+        .MySql => '`',
+    }
+}
+
+/// Whether double-quoted tokens (`"..."`) represent string literals rather than identifiers.
+pub fn Dialect.supports_double_quoted_string(d: Dialect) -> bool {
+    d is .MySql
+}
+
+/// Whether `'...'` string literals interpret backslash escapes (`\'`, `\\`, `\n`, ...).
+pub fn Dialect.supports_string_literal_backslash_escape(d: Dialect) -> bool {
+    d is .MySql
+}
+
+/// Whether PostgreSQL `E'...'` escape string literals are recognized.
+pub fn Dialect.supports_escape_string(d: Dialect) -> bool {
+    d is .PostgreSql | .Generic
+}
+
+/// Whether PostgreSQL `$$...$$` / `$tag$...$tag$` dollar-quoted strings are recognized.
+pub fn Dialect.supports_dollar_quoted_string(d: Dialect) -> bool {
+    d is .PostgreSql | .Generic
+}
+
+/// Whether `/* ... /* ... */ ... */` nested block comments are supported.
+pub fn Dialect.supports_nested_comments(d: Dialect) -> bool {
+    d is .Ansi | .PostgreSql | .Generic
+}
+
+/// Whether `# ...` starts a single-line comment.
+pub fn Dialect.supports_hash_comment(d: Dialect) -> bool {
+    d is .MySql
+}
+
+/// Whether numeric literals may contain `_` separators (e.g. `1_000_000`).
+pub fn Dialect.supports_numeric_literal_underscores(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql | .Sqlite
+}
+
+/// Whether `$1`, `$2` positional placeholders are recognized.
+pub fn Dialect.supports_dollar_placeholder(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql | .Sqlite
+}
+
+/// Whether `:name` named placeholders are recognized.
+pub fn Dialect.supports_colon_placeholder(d: Dialect) -> bool {
+    d is .Generic | .Sqlite | .PostgreSql | .Ansi | .MySql
+}
+
+/// Whether `x::TYPE` PostgreSQL-style cast syntax is supported.
+pub fn Dialect.supports_double_colon_cast(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql
+}
+
+/// Whether `ILIKE` is supported.
+pub fn Dialect.supports_ilike(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql
+}
+
+/// Whether `LIMIT offset, count` comma syntax is supported.
+pub fn Dialect.supports_limit_comma(d: Dialect) -> bool {
+    d is .Generic | .MySql | .Sqlite
+}
+
+/// Whether `DIV` integer division infix operator is supported.
+pub fn Dialect.supports_mysql_div(d: Dialect) -> bool {
+    d is .Generic | .MySql
+}
+
+/// Whether `&&` acts as logical AND (MySQL) rather than array overlap (PostgreSQL).
+pub fn Dialect.supports_double_ampersand_and(d: Dialect) -> bool {
+    d is .MySql
+}
+
+/// Whether unary `!` acts as logical NOT.
+pub fn Dialect.supports_bang_not(d: Dialect) -> bool {
+    d is .Generic | .MySql
+}
+
+/// Whether SQLite `GLOB`, `MATCH`, `REGEXP`, `ISNULL`, `NOTNULL` operators are supported.
+pub fn Dialect.supports_sqlite_operators(d: Dialect) -> bool {
+    d is .Generic | .Sqlite
+}
+
+/// Whether `RETURNING ...` clause is supported on DML statements.
+pub fn Dialect.supports_returning(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql | .Sqlite
+}
+
+/// Whether `ON CONFLICT ... DO UPDATE / DO NOTHING` is supported.
+pub fn Dialect.supports_on_conflict(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql | .Sqlite
+}
+
+/// Whether `ON DUPLICATE KEY UPDATE` is supported.
+pub fn Dialect.supports_on_duplicate_key_update(d: Dialect) -> bool {
+    d is .Generic | .MySql
+}
+
+/// Whether `FILTER (WHERE ...)` aggregate filter clause is supported.
+pub fn Dialect.supports_filter_during_aggregation(d: Dialect) -> bool {
+    d is .Generic | .Ansi | .PostgreSql | .Sqlite
+}
+
+/// Whether `QUALIFY` clause is supported in `SELECT`.
+pub fn Dialect.supports_qualify(d: Dialect) -> bool {
+    d is .Generic | .PostgreSql | .Ansi | .Sqlite | .MySql
+}
+
+/// Whether `CREATE TABLE` allows column definitions without an explicit data type (SQLite).
+pub fn Dialect.supports_untyped_columns(d: Dialect) -> bool {
+    d is .Sqlite | .Generic
+}
+
+/// Numeric Pratt precedence for `prec` under dialect `d`.
+/// Higher value binds tighter.
+pub fn Dialect.prec_value(d: Dialect, prec: Precedence) -> u8 {
+    match d {
+        .PostgreSql => match prec {
+            .Period => 200u8,
+            .DoubleColon => 140u8,
+            .Bracket => 130u8,
+            .UnaryPlusMinus => 125u8,
+            .Collate => 120u8,
+            .AtTimeZone => 110u8,
+            .Caret => 100u8,
+            .MulDivMod => 90u8,
+            .PlusMinus => 80u8,
+            .Xor => 75u8,
+            .Ampersand => 70u8,
+            .Pipe => 70u8,
+            .PgOther => 70u8,
+            .Between => 60u8,
+            .Like => 60u8,
+            .Comparison => 50u8,
+            .Eq => 50u8,
+            .Is => 40u8,
+            .UnaryNot => 30u8,
+            .And => 20u8,
+            .Or => 10u8,
+        },
+        .Sqlite => match prec {
+            .Period => 200u8,
+            .DoubleColon => 140u8,
+            .Bracket => 130u8,
+            .UnaryPlusMinus => 120u8,
+            .Collate => 115u8,
+            .AtTimeZone => 110u8,
+            .MulDivMod => 90u8,
+            .PlusMinus => 80u8,
+            .Xor => 75u8,
+            .Ampersand => 70u8,
+            .Caret => 68u8,
+            .Pipe => 66u8,
+            .PgOther => 66u8,
+            .Comparison => 55u8,
+            .Between => 50u8,
+            .Like => 50u8,
+            .Eq => 50u8,
+            .Is => 40u8,
+            .UnaryNot => 30u8,
+            .And => 20u8,
+            .Or => 10u8,
+        },
+        _ => match prec {
+            .Period => 200u8,
+            .DoubleColon => 140u8,
+            .Bracket => 130u8,
+            .UnaryPlusMinus => 120u8,
+            .Collate => 115u8,
+            .AtTimeZone => 110u8,
+            .MulDivMod => 90u8,
+            .PlusMinus => 80u8,
+            .Xor => 75u8,
+            .Ampersand => 70u8,
+            .Caret => 68u8,
+            .Pipe => 66u8,
+            .PgOther => 66u8,
+            .Between => 55u8,
+            .Like => 55u8,
+            .Comparison => 50u8,
+            .Eq => 50u8,
+            .Is => 40u8,
+            .UnaryNot => 30u8,
+            .And => 20u8,
+            .Or => 10u8,
+        },
+    }
+}

@@ -1,0 +1,792 @@
+/// Full multi-dialect SQL Abstract Syntax Tree (AST).
+namespace sqlparser
+
+/// An identifier (possibly delimited with `"`, `` ` ``, or `[`).
+@derive(Eq, Show)
+pub struct Ident {
+    pub value: str
+    pub quote_style: Option<u8>
+}
+
+/// Construct an unquoted identifier.
+pub fn Ident.new(value: str) -> Ident {
+    Ident { value: value.clone(), quote_style: .None }
+}
+
+/// Construct a quoted identifier with delimiter `quote` (`"`, `` ` ``, or `[`).
+pub fn Ident.with_quote(quote: u8, value: str) -> Ident {
+    Ident { value: value.clone(), quote_style: .Some(quote) }
+}
+
+/// A possibly qualified object name (e.g. `schema.table` or `db.schema.table`).
+@derive(Eq, Show)
+pub struct ObjectName {
+    pub parts: Vec<Ident>
+}
+
+/// Construct a single-part object name.
+pub fn ObjectName.single(name: str) -> ObjectName {
+    ObjectName { parts: [Ident.new(name)] }
+}
+
+/// Primitive SQL literal values.
+@derive(Eq, Show)
+pub enum Value {
+    Number { value: str, is_long: bool }
+    SingleQuotedString(str)
+    EscapedStringLiteral(str)
+    DollarQuotedString { value: str, tag: Option<str> }
+    DoubleQuotedString(str)
+    HexStringLiteral(str)
+    NationalStringLiteral(str)
+    Boolean(bool)
+    Null
+    Placeholder(str)
+}
+
+/// Unary operators.
+@derive(Copy, Eq, Show)
+pub enum UnaryOperator {
+    Plus
+    Minus
+    Not
+    BitwiseNot
+    BangNot
+    PGAbs
+}
+
+/// Binary operators.
+@derive(Copy, Eq, Show)
+pub enum BinaryOperator {
+    Plus
+    Minus
+    Multiply
+    Divide
+    Modulo
+    StringConcat
+    Gt
+    Lt
+    GtEq
+    LtEq
+    Spaceship
+    Eq
+    NotEq
+    And
+    Or
+    Xor
+    BitwiseOr
+    BitwiseAnd
+    BitwiseXor
+    ShiftLeft
+    ShiftRight
+    MyIntegerDivide
+    // PostgreSQL / JSON operators
+    Arrow
+    LongArrow
+    HashArrow
+    HashLongArrow
+    AtArrow
+    ArrowAt
+    HashMinus
+    AtQuestion
+    AtAt
+    Question
+    QuestionAnd
+    QuestionPipe
+    PGRegexMatch
+    PGRegexIMatch
+    PGRegexNotMatch
+    PGRegexNotIMatch
+    PGStartsWith
+    PGOverlap
+    // SQLite / pattern operators
+    Match
+    NotMatch
+    Regexp
+    NotRegexp
+    Glob
+    NotGlob
+}
+
+/// Timezone qualifier for `TIME` and `TIMESTAMP` types.
+@derive(Copy, Eq, Show)
+pub enum TimezoneInfo {
+    None
+    WithTimeZone
+    WithoutTimeZone
+    Tz
+}
+
+/// SQL data types.
+@derive(Eq, Show)
+pub enum DataType {
+    Char(Option<u64>)
+    Varchar(Option<u64>)
+    Text
+    TinyInt { length: Option<u64>, unsigned: bool }
+    SmallInt { length: Option<u64>, unsigned: bool }
+    Int { length: Option<u64>, unsigned: bool }
+    Integer { length: Option<u64>, unsigned: bool }
+    BigInt { length: Option<u64>, unsigned: bool }
+    Real
+    Float(Option<u64>)
+    Double
+    DoublePrecision
+    Decimal { precision: Option<u64>, scale: Option<u64> }
+    Numeric { precision: Option<u64>, scale: Option<u64> }
+    Boolean
+    Bool
+    Date
+    Time { precision: Option<u64>, tz: TimezoneInfo }
+    Timestamp { precision: Option<u64>, tz: TimezoneInfo }
+    Interval
+    Bytea
+    Blob(Option<u64>)
+    Binary(Option<u64>)
+    Varbinary(Option<u64>)
+    Uuid
+    Json
+    Jsonb
+    Serial
+    BigSerial
+    Array(Box<DataType>)
+    Custom { name: ObjectName, modifiers: Vec<str> }
+    Unspecified
+}
+
+/// Date/time field used in `EXTRACT` and `INTERVAL`.
+@derive(Eq, Show)
+pub enum DateTimeField {
+    Year
+    Month
+    Week
+    Day
+    Hour
+    Minute
+    Second
+    Millisecond
+    Microsecond
+    Epoch
+    Dow
+    Doy
+    Quarter
+    Century
+    Timezone
+    TimezoneHour
+    TimezoneMinute
+    Custom(str)
+}
+
+/// Trim side specification (`BOTH`, `LEADING`, `TRAILING`).
+@derive(Copy, Eq, Show)
+pub enum TrimWhereField {
+    Both
+    Leading
+    Trailing
+}
+
+/// Function argument expression (possibly named or wildcard).
+@derive(Eq, Show)
+pub enum FunctionArg {
+    Unnamed(FunctionArgExpr)
+    Named { name: Ident, arg: FunctionArgExpr }
+}
+
+/// Inner expression of a function argument.
+@derive(Eq, Show)
+pub enum FunctionArgExpr {
+    Expr(Expr)
+    QualifiedWildcard(ObjectName)
+    Wildcard
+}
+
+/// Window frame unit (`ROWS`, `RANGE`, `GROUPS`).
+@derive(Copy, Eq, Show)
+pub enum WindowFrameUnits {
+    Rows
+    Range
+    Groups
+}
+
+/// Window frame bound.
+@derive(Eq, Show)
+pub enum WindowFrameBound {
+    CurrentRow
+    Preceding(Option<Box<Expr>>)
+    Following(Option<Box<Expr>>)
+}
+
+/// Window frame specification (`ROWS BETWEEN ... AND ...`).
+@derive(Eq, Show)
+pub struct WindowFrame {
+    pub units: WindowFrameUnits
+    pub start_bound: WindowFrameBound
+    pub end_bound: Option<WindowFrameBound>
+}
+
+/// Window specification (`PARTITION BY ... ORDER BY ... frame`).
+@derive(Eq, Show)
+pub struct WindowSpec {
+    pub window_name: Option<Ident>
+    pub partition_by: Vec<Expr>
+    pub order_by: Vec<OrderByExpr>
+    pub window_frame: Option<WindowFrame>
+}
+
+/// Either a named window reference or an inline `WindowSpec`.
+@derive(Eq, Show)
+pub enum WindowType {
+    WindowSpec(WindowSpec)
+    NamedWindow(Ident)
+}
+
+/// Named window definition in `WINDOW w AS (...)`.
+@derive(Eq, Show)
+pub struct NamedWindowDefinition {
+    pub name: Ident
+    pub spec: WindowSpec
+}
+
+/// Function call expression (scalar, aggregate with `DISTINCT`/`ORDER BY`/`FILTER`, or window with `OVER`).
+@derive(Eq, Show)
+pub struct FunctionCall {
+    pub name: ObjectName
+    pub distinct: bool
+    pub args: Vec<FunctionArg>
+    pub order_by: Vec<OrderByExpr>
+    pub filter: Option<Box<Expr>>
+    pub over: Option<WindowType>
+}
+
+/// `ORDER BY` expression item.
+@derive(Eq, Show)
+pub struct OrderByExpr {
+    pub expr: Expr
+    pub asc: Option<bool>
+    pub nulls_first: Option<bool>
+}
+
+/// SQL expression AST node.
+@derive(Eq, Show)
+pub enum Expr {
+    Identifier(Ident)
+    CompoundIdentifier(Vec<Ident>)
+    Value(Value)
+    UnaryOp { op: UnaryOperator, expr: Box<Expr> }
+    BinaryOp { left: Box<Expr>, op: BinaryOperator, right: Box<Expr> }
+    IsNull(Box<Expr>)
+    IsNotNull(Box<Expr>)
+    IsTrue(Box<Expr>)
+    IsNotTrue(Box<Expr>)
+    IsFalse(Box<Expr>)
+    IsNotFalse(Box<Expr>)
+    IsUnknown(Box<Expr>)
+    IsNotUnknown(Box<Expr>)
+    IsDistinctFrom { left: Box<Expr>, right: Box<Expr> }
+    IsNotDistinctFrom { left: Box<Expr>, right: Box<Expr> }
+    InList { expr: Box<Expr>, list: Vec<Expr>, negated: bool }
+    InSubquery { expr: Box<Expr>, subquery: Box<Query>, negated: bool }
+    Between { expr: Box<Expr>, negated: bool, low: Box<Expr>, high: Box<Expr> }
+    Like { negated: bool, expr: Box<Expr>, pattern: Box<Expr>, escape_char: Option<str> }
+    ILike { negated: bool, expr: Box<Expr>, pattern: Box<Expr>, escape_char: Option<str> }
+    SimilarTo { negated: bool, expr: Box<Expr>, pattern: Box<Expr>, escape_char: Option<str> }
+    AnyOp { left: Box<Expr>, op: BinaryOperator, right: Box<Expr>, is_some: bool }
+    AllOp { left: Box<Expr>, op: BinaryOperator, right: Box<Expr> }
+    Exists { subquery: Box<Query>, negated: bool }
+    Subquery(Box<Query>)
+    Nested(Box<Expr>)
+    Tuple(Vec<Expr>)
+    Array(Vec<Expr>)
+    ArraySubquery(Box<Query>)
+    Subscript { expr: Box<Expr>, index: Box<Expr> }
+    Cast { expr: Box<Expr>, data_type: DataType, pg_style: bool }
+    Case {
+        operand: Option<Box<Expr>>
+        conditions: Vec<Expr>
+        results: Vec<Expr>
+        else_result: Option<Box<Expr>>
+    }
+    Function(FunctionCall)
+    Extract { field: DateTimeField, expr: Box<Expr> }
+    Interval { value: Box<Expr>, leading_field: Option<DateTimeField> }
+    Trim { expr: Box<Expr>, trim_where: Option<TrimWhereField>, trim_what: Option<Box<Expr>> }
+    Substring { expr: Box<Expr>, substring_from: Option<Box<Expr>>, substring_for: Option<Box<Expr>> }
+    Position { expr: Box<Expr>, in_expr: Box<Expr> }
+    Collate { expr: Box<Expr>, collation: ObjectName }
+    AtTimeZone { timestamp: Box<Expr>, time_zone: Box<Expr> }
+    TypedString { data_type: DataType, value: str }
+}
+
+/// Table alias with optional column alias list: `AS alias (c1, c2)`.
+@derive(Eq, Show)
+pub struct TableAlias {
+    pub name: Ident
+    pub columns: Vec<Ident>
+}
+
+/// Common Table Expression (`WITH cte (cols) AS ([NOT] MATERIALIZED (query))`).
+@derive(Eq, Show)
+pub struct Cte {
+    pub alias: TableAlias
+    pub query: Box<Query>
+    pub materialized: Option<bool>
+}
+
+/// `WITH [RECURSIVE] ...` clause.
+@derive(Eq, Show)
+pub struct With {
+    pub recursive: bool
+    pub cte_tables: Vec<Cte>
+}
+
+/// `DISTINCT` or PostgreSQL `DISTINCT ON (...)`.
+@derive(Eq, Show)
+pub enum Distinct {
+    Distinct
+    On(Vec<Expr>)
+}
+
+/// One item in a `SELECT` projection list (also reused for `RETURNING`).
+@derive(Eq, Show)
+pub enum SelectItem {
+    UnnamedExpr(Expr)
+    ExprWithAlias { expr: Expr, alias: Ident }
+    QualifiedWildcard(ObjectName)
+    Wildcard
+}
+
+/// `JOIN` condition (`ON expr`, `USING (cols)`, or none).
+@derive(Eq, Show)
+pub enum JoinConstraint {
+    On(Expr)
+    Using(Vec<Ident>)
+    None
+}
+
+/// `JOIN` type + constraint.
+@derive(Eq, Show)
+pub enum JoinOperator {
+    Join(JoinConstraint)
+    Inner(JoinConstraint)
+    LeftOuter(JoinConstraint)
+    RightOuter(JoinConstraint)
+    FullOuter(JoinConstraint)
+    CrossJoin
+    NaturalInner
+    NaturalLeftOuter
+    NaturalRightOuter
+    NaturalFullOuter
+}
+
+/// A single `JOIN` attached to a table factor.
+@derive(Eq, Show)
+pub struct Join {
+    pub relation: TableFactor
+    pub join_operator: JoinOperator
+}
+
+/// A table reference in a `FROM` or `JOIN` clause.
+@derive(Eq, Show)
+pub enum TableFactor {
+    Table { name: ObjectName, alias: Option<TableAlias> }
+    Derived { lateral: bool, subquery: Box<Query>, alias: Option<TableAlias> }
+    NestedJoin(Box<TableWithJoins>)
+}
+
+/// A table factor plus its chain of `JOIN`s.
+@derive(Eq, Show)
+pub struct TableWithJoins {
+    pub relation: TableFactor
+    pub joins: Vec<Join>
+}
+
+/// `GROUP BY` clause (`ALL` or expression list).
+@derive(Eq, Show)
+pub enum GroupByExpr {
+    All
+    Expressions(Vec<Expr>)
+}
+
+/// A `SELECT` core specification.
+@derive(Eq, Show)
+pub struct Select {
+    pub distinct: Option<Distinct>
+    pub projection: Vec<SelectItem>
+    pub from: Vec<TableWithJoins>
+    pub selection: Option<Expr>
+    pub group_by: GroupByExpr
+    pub having: Option<Expr>
+    pub named_window: Vec<NamedWindowDefinition>
+    pub qualify: Option<Expr>
+}
+
+/// Set operator (`UNION`, `INTERSECT`, `EXCEPT`).
+@derive(Copy, Eq, Show)
+pub enum SetOperator {
+    Union
+    Except
+    Intersect
+}
+
+/// Set quantifier (`ALL`, `DISTINCT`, or omitted).
+@derive(Copy, Eq, Show)
+pub enum SetQuantifier {
+    None
+    All
+    Distinct
+}
+
+/// Body of a `Query`.
+@derive(Eq, Show)
+pub enum SetExpr {
+    Select(Box<Select>)
+    Query(Box<Query>)
+    SetOperation {
+        op: SetOperator
+        set_quantifier: SetQuantifier
+        left: Box<SetExpr>
+        right: Box<SetExpr>
+    }
+    Values(Vec<Vec<Expr>>)
+}
+
+/// Locking mode for `FOR UPDATE` / `FOR SHARE`.
+@derive(Copy, Eq, Show)
+pub enum LockType {
+    Update
+    Share
+}
+
+/// Non-blocking option for `FOR UPDATE` / `FOR SHARE`.
+@derive(Copy, Eq, Show)
+pub enum NonBlock {
+    Nowait
+    SkipLocked
+}
+
+/// Row-level locking clause (`FOR UPDATE [OF tbl] [NOWAIT | SKIP LOCKED]`).
+@derive(Eq, Show)
+pub struct LockClause {
+    pub lock_type: LockType
+    pub of: Option<ObjectName>
+    pub nonblock: Option<NonBlock>
+}
+
+/// Complete SQL query (`WITH`, `SetExpr`, `ORDER BY`, `LIMIT`, `OFFSET`, `FOR UPDATE`).
+@derive(Eq, Show)
+pub struct Query {
+    pub with: Option<With>
+    pub body: Box<SetExpr>
+    pub order_by: Vec<OrderByExpr>
+    pub limit: Option<Expr>
+    pub offset: Option<Expr>
+    pub locks: Vec<LockClause>
+}
+
+/// Column assignment (`col = expr`).
+@derive(Eq, Show)
+pub struct Assignment {
+    pub target: ObjectName
+    pub value: Expr
+}
+
+/// SQLite `INSERT OR <action>` conflict resolution clause.
+@derive(Copy, Eq, Show)
+pub enum SqliteOnConflict {
+    Rollback
+    Abort
+    Fail
+    Ignore
+    Replace
+}
+
+/// Target of `ON CONFLICT (...)` or `ON CONFLICT ON CONSTRAINT name`.
+@derive(Eq, Show)
+pub enum ConflictTarget {
+    Columns(Vec<Ident>)
+    OnConstraint(Ident)
+}
+
+/// Action of `ON CONFLICT ... DO NOTHING | DO UPDATE SET ... [WHERE ...]`.
+@derive(Eq, Show)
+pub enum OnConflictAction {
+    DoNothing
+    DoUpdate { assignments: Vec<Assignment>, selection: Option<Expr> }
+}
+
+/// Upsert clause on `INSERT`.
+@derive(Eq, Show)
+pub enum OnInsert {
+    OnConflict {
+        target: Option<ConflictTarget>
+        target_where: Option<Expr>
+        action: OnConflictAction
+    }
+    OnDuplicateKeyUpdate(Vec<Assignment>)
+}
+
+/// Source of rows for `INSERT`.
+@derive(Eq, Show)
+pub enum InsertSource {
+    Query(Box<Query>)
+    DefaultValues
+}
+
+/// `INSERT` statement.
+@derive(Eq, Show)
+pub struct InsertStmt {
+    pub with: Option<With>
+    pub or_action: Option<SqliteOnConflict>
+    pub ignore: bool
+    pub into: bool
+    pub table_name: ObjectName
+    pub table_alias: Option<Ident>
+    pub columns: Vec<Ident>
+    pub source: InsertSource
+    pub on: Option<OnInsert>
+    pub returning: Vec<SelectItem>
+}
+
+/// `UPDATE` statement.
+@derive(Eq, Show)
+pub struct UpdateStmt {
+    pub with: Option<With>
+    pub table: TableWithJoins
+    pub assignments: Vec<Assignment>
+    pub from: Vec<TableWithJoins>
+    pub selection: Option<Expr>
+    pub order_by: Vec<OrderByExpr>
+    pub limit: Option<Expr>
+    pub returning: Vec<SelectItem>
+}
+
+/// `DELETE` statement.
+@derive(Eq, Show)
+pub struct DeleteStmt {
+    pub with: Option<With>
+    pub from: Vec<TableWithJoins>
+    pub using: Vec<TableWithJoins>
+    pub selection: Option<Expr>
+    pub order_by: Vec<OrderByExpr>
+    pub limit: Option<Expr>
+    pub returning: Vec<SelectItem>
+}
+
+/// Referential action for foreign keys (`ON DELETE` / `ON UPDATE`).
+@derive(Copy, Eq, Show)
+pub enum ReferentialAction {
+    Restrict
+    Cascade
+    SetNull
+    NoAction
+    SetDefault
+}
+
+/// Column-level constraint / option.
+@derive(Eq, Show)
+pub enum ColumnOption {
+    Null
+    NotNull
+    Default(Expr)
+    Unique { is_primary: bool }
+    ForeignKey {
+        foreign_table: ObjectName
+        referred_columns: Vec<Ident>
+        on_delete: Option<ReferentialAction>
+        on_update: Option<ReferentialAction>
+    }
+    Check(Expr)
+    AutoIncrement
+    Autoincrement
+    Generated { always: bool, expr: Expr, stored: bool }
+    Identity { always: bool }
+    Collate(ObjectName)
+}
+
+/// Named or unnamed column option.
+@derive(Eq, Show)
+pub struct ColumnOptionDef {
+    pub name: Option<Ident>
+    pub option: ColumnOption
+}
+
+/// Column definition inside `CREATE TABLE` or `ALTER TABLE ADD COLUMN`.
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub name: Ident
+    pub data_type: DataType
+    pub options: Vec<ColumnOptionDef>
+}
+
+/// Table-level constraint (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`).
+@derive(Eq, Show)
+pub enum TableConstraint {
+    Unique { name: Option<Ident>, columns: Vec<Ident>, is_primary: bool }
+    ForeignKey {
+        name: Option<Ident>
+        columns: Vec<Ident>
+        foreign_table: ObjectName
+        referred_columns: Vec<Ident>
+        on_delete: Option<ReferentialAction>
+        on_update: Option<ReferentialAction>
+    }
+    Check { name: Option<Ident>, expr: Expr }
+}
+
+/// `CREATE [TEMP] TABLE [IF NOT EXISTS] ...` statement.
+@derive(Eq, Show)
+pub struct CreateTableStmt {
+    pub temporary: bool
+    pub if_not_exists: bool
+    pub name: ObjectName
+    pub columns: Vec<ColumnDef>
+    pub constraints: Vec<TableConstraint>
+    pub query: Option<Box<Query>>
+}
+
+/// `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] ... [WHERE ...]` statement.
+@derive(Eq, Show)
+pub struct CreateIndexStmt {
+    pub unique: bool
+    pub concurrently: bool
+    pub if_not_exists: bool
+    pub name: Option<ObjectName>
+    pub table_name: ObjectName
+    pub using: Option<Ident>
+    pub columns: Vec<OrderByExpr>
+    pub predicate: Option<Expr>
+}
+
+/// Single operation inside `ALTER TABLE`.
+@derive(Eq, Show)
+pub enum AlterTableOperation {
+    AddColumn { if_not_exists: bool, column_def: ColumnDef }
+    AddConstraint(TableConstraint)
+    DropColumn { column_name: Ident, if_exists: bool, cascade: bool }
+    DropConstraint { name: Ident, if_exists: bool, cascade: bool }
+    RenameColumn { old_column_name: Ident, new_column_name: Ident }
+    RenameTable { table_name: ObjectName }
+}
+
+/// `ALTER TABLE` statement.
+@derive(Eq, Show)
+pub struct AlterTableStmt {
+    pub if_exists: bool
+    pub name: ObjectName
+    pub operations: Vec<AlterTableOperation>
+}
+
+/// Object type for `DROP` statements.
+@derive(Copy, Eq, Show)
+pub enum ObjectType {
+    Table
+    View
+    MaterializedView
+    Index
+}
+
+/// `DROP TABLE|VIEW|INDEX ...` statement.
+@derive(Eq, Show)
+pub struct DropStmt {
+    pub object_type: ObjectType
+    pub concurrently: bool
+    pub if_exists: bool
+    pub names: Vec<ObjectName>
+    pub cascade: bool
+    pub restrict: bool
+}
+
+/// `CREATE [OR REPLACE] [TEMP] [MATERIALIZED] VIEW ...` statement.
+@derive(Eq, Show)
+pub struct CreateViewStmt {
+    pub or_replace: bool
+    pub temporary: bool
+    pub materialized: bool
+    pub if_not_exists: bool
+    pub name: ObjectName
+    pub columns: Vec<Ident>
+    pub query: Box<Query>
+}
+
+/// Transaction start keyword (`BEGIN` vs `START TRANSACTION`).
+@derive(Copy, Eq, Show)
+pub enum TransactionStartKind {
+    Begin
+    StartTransaction
+}
+
+/// SQLite transaction modifier (`DEFERRED`, `IMMEDIATE`, `EXCLUSIVE`).
+@derive(Copy, Eq, Show)
+pub enum TransactionModifier {
+    Deferred
+    Immediate
+    Exclusive
+}
+
+/// Transaction isolation level.
+@derive(Copy, Eq, Show)
+pub enum IsolationLevel {
+    ReadUncommitted
+    ReadCommitted
+    RepeatableRead
+    Serializable
+}
+
+/// Transaction access or isolation mode.
+@derive(Copy, Eq, Show)
+pub enum TransactionMode {
+    ReadOnly
+    ReadWrite
+    IsolationLevel(IsolationLevel)
+}
+
+/// `BEGIN` / `START TRANSACTION` statement.
+@derive(Eq, Show)
+pub struct StartTransactionStmt {
+    pub kind: TransactionStartKind
+    pub modifier: Option<TransactionModifier>
+    pub modes: Vec<TransactionMode>
+}
+
+/// `COMMIT` statement.
+@derive(Copy, Eq, Show)
+pub struct CommitStmt {
+    pub chain: bool
+}
+
+/// `ROLLBACK` statement.
+@derive(Eq, Show)
+pub struct RollbackStmt {
+    pub savepoint: Option<Ident>
+    pub chain: bool
+}
+
+/// `EXPLAIN [QUERY PLAN | ANALYZE | VERBOSE] stmt` statement.
+@derive(Eq, Show)
+pub struct ExplainStmt {
+    pub query_plan: bool
+    pub analyze: bool
+    pub verbose: bool
+    pub format: Option<Ident>
+    pub statement: Box<Statement>
+}
+
+/// Top-level SQL statement AST node.
+@derive(Eq, Show)
+pub enum Statement {
+    Query(Box<Query>)
+    Insert(InsertStmt)
+    Update(UpdateStmt)
+    Delete(DeleteStmt)
+    CreateTable(CreateTableStmt)
+    CreateIndex(CreateIndexStmt)
+    AlterTable(AlterTableStmt)
+    Drop(DropStmt)
+    CreateView(CreateViewStmt)
+    StartTransaction(StartTransactionStmt)
+    Commit(CommitStmt)
+    Rollback(RollbackStmt)
+    Savepoint { name: Ident }
+    ReleaseSavepoint { name: Ident }
+    Explain(ExplainStmt)
+}

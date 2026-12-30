@@ -1,0 +1,64 @@
+/// Full SELECT, CTE, JOIN, WINDOW, QUALIFY, set operation, ORDER BY, LIMIT/OFFSET, and FOR UPDATE tests.
+namespace sqlparser
+
+test "query basic select distinct and distinct on" {
+    let _ = verified_all_dialects("SELECT 1, 'hello', true, false, NULL")?
+    let _ = verified_all_dialects("SELECT id, name AS user_name, u.* FROM users AS u")?
+    let _ = verified_all_dialects("SELECT DISTINCT country, city FROM addresses")?
+    let _ = verified_stmt(.PostgreSql, "SELECT DISTINCT ON (dept_id) dept_id, emp_id, salary FROM employees ORDER BY dept_id ASC, salary DESC")?
+    let _ = verified_stmt_canonical(.Ansi, "SELECT id uid FROM users u", "SELECT id AS uid FROM users AS u")?
+}
+
+test "query with cte and recursive cte" {
+    let _ = verified_all_dialects("WITH active AS (SELECT id, name FROM users WHERE active = true) SELECT id, name FROM active")?
+    let _ = verified_all_dialects("WITH RECURSIVE nums (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 10) SELECT n FROM nums")?
+    let _ = verified_stmt(.PostgreSql, "WITH a AS MATERIALIZED (SELECT id FROM t1), b AS NOT MATERIALIZED (SELECT id FROM t2) SELECT a.id FROM a JOIN b ON a.id = b.id")?
+}
+
+test "query all join types on using subqueries and lateral" {
+    let _ = verified_all_dialects("SELECT * FROM a JOIN b ON a.id = b.a_id INNER JOIN c ON b.c_id = c.id")?
+    let _ = verified_all_dialects("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id RIGHT JOIN c USING (id, tenant_id) FULL JOIN d ON c.d_id = d.id")?
+    let _ = verified_all_dialects("SELECT * FROM a CROSS JOIN b NATURAL JOIN c NATURAL LEFT JOIN d NATURAL RIGHT JOIN e NATURAL FULL JOIN f")?
+    let _ = verified_stmt_canonical(.Ansi, "SELECT * FROM a LEFT OUTER JOIN b ON a.id = b.id", "SELECT * FROM a LEFT JOIN b ON a.id = b.id")?
+    let _ = verified_all_dialects("SELECT sub.id FROM (SELECT id FROM users WHERE active = true) AS sub")?
+    let _ = verified_stmt(.PostgreSql, "SELECT u.id, latest.total FROM users AS u LEFT JOIN LATERAL (SELECT total FROM orders WHERE orders.user_id = u.id ORDER BY created_at DESC LIMIT 1) AS latest ON true")?
+    let _ = verified_all_dialects("SELECT * FROM (a JOIN b ON a.id = b.a_id) LEFT JOIN c ON b.id = c.b_id")?
+}
+
+test "query group by having window frames and qualify" {
+    let _ = verified_all_dialects("SELECT dept, COUNT(*) AS cnt, AVG(salary) AS avg_sal FROM employees GROUP BY dept HAVING COUNT(*) > 5")?
+    let _ = verified_stmt(.Generic, "SELECT dept, role, SUM(salary) FROM employees GROUP BY ALL")?
+    let _ = verified_all_dialects("SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC NULLS LAST) AS rn FROM employees")?
+    let _ = verified_all_dialects("SELECT dt, SUM(rev) OVER (ORDER BY dt ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total FROM sales")?
+    let _ = verified_all_dialects("SELECT dt, AVG(val) OVER (PARTITION BY sensor ORDER BY dt RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM readings")?
+    let _ = verified_all_dialects("SELECT id, SUM(x) OVER w FROM t WINDOW w AS (PARTITION BY grp ORDER BY ts GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")?
+    let _ = verified_stmt(.Generic, "SELECT id, dept, salary FROM employees QUALIFY ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) = 1")?
+}
+
+test "query set operations union intersect except" {
+    let _ = verified_all_dialects("SELECT id FROM a UNION SELECT id FROM b")?
+    let _ = verified_all_dialects("SELECT id FROM a UNION ALL SELECT id FROM b EXCEPT SELECT id FROM c")?
+    let _ = verified_all_dialects("SELECT id FROM a INTERSECT SELECT id FROM b UNION DISTINCT SELECT id FROM c")?
+    let _ = verified_all_dialects("(SELECT id FROM a ORDER BY id LIMIT 5) UNION ALL (SELECT id FROM b ORDER BY id LIMIT 5)")?
+
+    // Verify INTERSECT binds tighter than UNION
+    let stmt: Statement = parse_statement(.Ansi, "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3")?
+    assert stmt is .Query(q)
+        && q.view().body.view() is .SetOperation { op: .Union, right, .. }
+        && right.view() is .SetOperation { op: .Intersect, .. }
+}
+
+test "query order by nulls limit offset fetch and for update" {
+    let _ = verified_all_dialects("SELECT id, name FROM users ORDER BY name ASC NULLS FIRST, created_at DESC NULLS LAST LIMIT 20 OFFSET 40")?
+    let _ = verified_stmt_canonical(.MySql, "SELECT id FROM users LIMIT 40, 20", "SELECT id FROM users LIMIT 20 OFFSET 40")?
+    let _ = verified_stmt_canonical(.Sqlite, "SELECT id FROM users LIMIT 10, 5", "SELECT id FROM users LIMIT 5 OFFSET 10")?
+    let _ = verified_stmt_canonical(.Ansi, "SELECT id FROM users OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY", "SELECT id FROM users LIMIT 10 OFFSET 5")?
+    let _ = verified_stmt(.PostgreSql, "SELECT id FROM jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED")?
+    let _ = verified_stmt(.PostgreSql, r"SELECT id FROM accounts WHERE id = $1 FOR UPDATE OF accounts NOWAIT")?
+    let _ = verified_stmt(.PostgreSql, r"SELECT id FROM accounts WHERE id = $1 FOR SHARE")?
+}
+
+test "query complex real world analytics pipeline" {
+    let sql: str = "WITH RECURSIVE org_tree (id, parent_id, depth) AS (SELECT id, parent_id, 0 FROM orgs WHERE parent_id IS NULL UNION ALL SELECT o.id, o.parent_id, t.depth + 1 FROM orgs AS o INNER JOIN org_tree AS t ON o.parent_id = t.id), rev AS (SELECT org_id, SUM(amount) FILTER (WHERE status = 'paid') AS paid_total, COUNT(DISTINCT customer_id) AS buyers FROM invoices WHERE created_at >= DATE '2026-01-01' GROUP BY org_id HAVING SUM(amount) > 1000) SELECT t.id, t.depth, COALESCE(r.paid_total, 0)::NUMERIC(12, 2) AS paid, RANK() OVER (PARTITION BY t.depth ORDER BY r.paid_total DESC NULLS LAST) AS rnk FROM org_tree AS t LEFT JOIN rev AS r ON t.id = r.org_id ORDER BY t.depth ASC, rnk ASC LIMIT 50 OFFSET 0"
+    let _ = verified_stmt(.PostgreSql, sql)?
+}

@@ -1,0 +1,666 @@
+/// DML (`INSERT`, `UPDATE`, `DELETE`), DDL (`CREATE TABLE/INDEX/VIEW`, `ALTER TABLE`, `DROP`),
+/// transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`), and `EXPLAIN` parsers.
+namespace sqlparser
+
+priv fn Parser.parse_assignments(mut p: Parser) -> Vec<Assignment> fails { Error } {
+    let out: Vec<Assignment> = []
+    while true {
+        let target: ObjectName = p.parse_object_name()?
+        p.expect_token(.Eq)?
+        let value: Expr = p.parse_expr()?
+        out.push(Assignment { target, value })
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    out
+}
+
+priv fn Parser.parse_optional_returning(mut p: Parser) -> Vec<SelectItem> fails { Error } {
+    if p.dialect.supports_returning() && p.parse_keyword(.Returning) {
+        p_parse_select_items(mut p)?
+    } else {
+        []
+    }
+}
+
+priv fn p_parse_insert(mut p: Parser, is_replace: bool, move with: Option<With>) -> InsertStmt fails { Error } {
+    let or_action: Option<SqliteOnConflict> = if is_replace {
+        p.expect_keyword(.Replace)?
+        .Some(.Replace)
+    } else {
+        p.expect_keyword(.Insert)?
+        if p.parse_keyword(.Or) {
+            if p.parse_keyword(.Rollback) {
+                .Some(.Rollback)
+            } else if p.parse_keyword(.Abort) {
+                .Some(.Abort)
+            } else if p.parse_keyword(.Fail) {
+                .Some(.Fail)
+            } else if p.parse_keyword(.Ignore) {
+                .Some(.Ignore)
+            } else if p.parse_keyword(.Replace) {
+                .Some(.Replace)
+            } else {
+                fail Error.parser("expected ROLLBACK, ABORT, FAIL, IGNORE, or REPLACE after INSERT OR", p.peek_span())
+            }
+        } else {
+            .None
+        }
+    }
+
+    let ignore: bool = p.parse_keyword(.Ignore)
+    let into: bool = p.parse_keyword(.Into)
+    let table_name: ObjectName = p.parse_object_name()?
+
+    let table_alias: Option<Ident> = if p.parse_keyword(.As) {
+        .Some(p.parse_identifier()?)
+    } else {
+        .None
+    }
+
+    let columns: Vec<Ident> = if p.peek_token() is .LParen {
+        // Distinguish column list `(a, b)` from subquery `(SELECT ...)`
+        if p.peek_nth_keyword(1u64, .Select) || p.peek_nth_keyword(1u64, .With) || p.peek_nth_keyword(1u64, .Values) {
+            []
+        } else {
+            p.parse_parenthesized_ident_list()?
+        }
+    } else {
+        []
+    }
+
+    let source: InsertSource = if p_parse_keywords2(mut p, .Default, .Values) {
+        .DefaultValues
+    } else {
+        .Query(Box.new(p.parse_query()?))
+    }
+
+    let on: Option<OnInsert> = if p.dialect.supports_on_conflict() && p_parse_keywords2(mut p, .On, .Conflict) {
+        let target: Option<ConflictTarget> = if p.peek_token() is .LParen {
+            .Some(.Columns(p.parse_parenthesized_ident_list()?))
+        } else if p_parse_keywords2(mut p, .On, .Constraint) {
+            .Some(.OnConstraint(p.parse_identifier()?))
+        } else {
+            .None
+        }
+        let target_where: Option<Expr> = if p.parse_keyword(.Where) {
+            .Some(p.parse_expr()?)
+        } else {
+            .None
+        }
+        p.expect_keyword(.Do)?
+        let action: OnConflictAction = if p.parse_keyword(.Nothing) {
+            .DoNothing
+        } else if p_parse_keywords2(mut p, .Update, .Set) {
+            let assignments: Vec<Assignment> = p.parse_assignments()?
+            let selection: Option<Expr> = if p.parse_keyword(.Where) {
+                .Some(p.parse_expr()?)
+            } else {
+                .None
+            }
+            .DoUpdate { assignments, selection }
+        } else {
+            fail Error.parser("expected NOTHING or UPDATE SET after DO", p.peek_span())
+        }
+        .Some(.OnConflict { target, target_where, action })
+    } else if p.dialect.supports_on_duplicate_key_update() && p_parse_keywords3(mut p, .On, .Duplicate, .Key) {
+        p.expect_keyword(.Update)?
+        .Some(.OnDuplicateKeyUpdate(p.parse_assignments()?))
+    } else {
+        .None
+    }
+
+    let returning: Vec<SelectItem> = p.parse_optional_returning()?
+    InsertStmt { with, or_action, ignore, into, table_name, table_alias, columns, source, on, returning }
+}
+
+priv fn p_parse_update(mut p: Parser, move with: Option<With>) -> UpdateStmt fails { Error } {
+    p.expect_keyword(.Update)?
+    let table: TableWithJoins = p_parse_table_and_joins(mut p)?
+    p.expect_keyword(.Set)?
+    let assignments: Vec<Assignment> = p.parse_assignments()?
+    let from: Vec<TableWithJoins> = if p.parse_keyword(.From) {
+        p_parse_from_list(mut p)?
+    } else {
+        []
+    }
+    let selection: Option<Expr> = if p.parse_keyword(.Where) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    let order_by: Vec<OrderByExpr> = if p_parse_keywords2(mut p, .Order, .By) {
+        p_parse_order_by_expr_list(mut p)?
+    } else {
+        []
+    }
+    let limit: Option<Expr> = if p.parse_keyword(.Limit) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    let returning: Vec<SelectItem> = p.parse_optional_returning()?
+    UpdateStmt { with, table, assignments, from, selection, order_by, limit, returning }
+}
+
+priv fn p_parse_delete(mut p: Parser, move with: Option<With>) -> DeleteStmt fails { Error } {
+    p.expect_keyword(.Delete)?
+    let _ = p.parse_keyword(.From)
+    let from: Vec<TableWithJoins> = p_parse_from_list(mut p)?
+    let using: Vec<TableWithJoins> = if p.parse_keyword(.Using) {
+        p_parse_from_list(mut p)?
+    } else {
+        []
+    }
+    let selection: Option<Expr> = if p.parse_keyword(.Where) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    let order_by: Vec<OrderByExpr> = if p_parse_keywords2(mut p, .Order, .By) {
+        p_parse_order_by_expr_list(mut p)?
+    } else {
+        []
+    }
+    let limit: Option<Expr> = if p.parse_keyword(.Limit) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    let returning: Vec<SelectItem> = p.parse_optional_returning()?
+    DeleteStmt { with, from, using, selection, order_by, limit, returning }
+}
+
+priv fn p_parse_create(mut p: Parser) -> Statement fails { Error } {
+    p.expect_keyword(.Create)?
+    let or_replace: bool = p_parse_keywords2(mut p, .Or, .Replace)
+    let temporary: bool = p.parse_keyword(.Temp) || p.parse_keyword(.Temporary)
+    let unique: bool = p.parse_keyword(.Unique)
+    let materialized: bool = p.parse_keyword(.Materialized)
+
+    if p.parse_keyword(.Table) {
+        return .CreateTable(p.parse_create_table(temporary)?)
+    }
+    if p.parse_keyword(.Index) {
+        return .CreateIndex(p.parse_create_index(unique)?)
+    }
+    if p.parse_keyword(.View) {
+        return .CreateView(p.parse_create_view(or_replace, temporary, materialized)?)
+    }
+    fail Error.parser("expected TABLE, INDEX, or VIEW after CREATE", p.peek_span())
+}
+
+priv fn Parser.parse_referential_action(mut p: Parser) -> ReferentialAction fails { Error } {
+    if p.parse_keyword(.Restrict) {
+        .Restrict
+    } else if p.parse_keyword(.Cascade) {
+        .Cascade
+    } else if p_parse_keywords2(mut p, .Set, .Null) {
+        .SetNull
+    } else if p_parse_keywords2(mut p, .Set, .Default) {
+        .SetDefault
+    } else if p_parse_keywords2(mut p, .No, .Action) {
+        .NoAction
+    } else {
+        fail Error.parser("expected RESTRICT, CASCADE, SET NULL, SET DEFAULT, or NO ACTION", p.peek_span())
+    }
+}
+
+priv fn Parser.parse_fk_actions(mut p: Parser) -> (Option<ReferentialAction>, Option<ReferentialAction>) fails { Error } {
+    let on_delete: Option<ReferentialAction> = .None
+    let on_update: Option<ReferentialAction> = .None
+    while p.peek_keyword(.On) {
+        if p_parse_keywords2(mut p, .On, .Delete) {
+            on_delete = .Some(p.parse_referential_action()?)
+        } else if p_parse_keywords2(mut p, .On, .Update) {
+            on_update = .Some(p.parse_referential_action()?)
+        } else {
+            break
+        }
+    }
+    (on_delete, on_update)
+}
+
+priv fn Parser.parse_column_def(mut p: Parser) -> ColumnDef fails { Error } {
+    let name: Ident = p.parse_identifier()?
+    // In SQLite/Generic, column type may be omitted before constraints, `,`, or `)`
+    let data_type: DataType = if p.dialect.supports_untyped_columns() && p.is_column_option_or_end() {
+        .Unspecified
+    } else {
+        p.parse_data_type()?
+    }
+    let options: Vec<ColumnOptionDef> = []
+    while true {
+        if p.peek_token() is .Comma | .RParen | .SemiColon | .Eof {
+            break
+        }
+        let cname: Option<Ident> = if p.parse_keyword(.Constraint) {
+            .Some(p.parse_identifier()?)
+        } else {
+            .None
+        }
+        let opt: ColumnOption = if p_parse_keywords2(mut p, .Not, .Null) {
+            .NotNull
+        } else if p.parse_keyword(.Null) {
+            .Null
+        } else if p.parse_keyword(.Default) {
+            .Default(p.parse_subexpr(p.dialect.prec_value(.Is))?)
+        } else if p_parse_keywords2(mut p, .Primary, .Key) {
+            let _ = p.parse_keyword(.Asc) || p.parse_keyword(.Desc)
+            .Unique { is_primary: true }
+        } else if p.parse_keyword(.Unique) {
+            .Unique { is_primary: false }
+        } else if p.parse_keyword(.References) {
+            let foreign_table: ObjectName = p.parse_object_name()?
+            let referred_columns: Vec<Ident> = if p.peek_token() is .LParen {
+                p.parse_parenthesized_ident_list()?
+            } else {
+                []
+            }
+            let (on_delete, on_update) = p.parse_fk_actions()?
+            .ForeignKey { foreign_table, referred_columns, on_delete, on_update }
+        } else if p.parse_keyword(.Check) {
+            p.expect_token(.LParen)?
+            let expr: Expr = p.parse_expr()?
+            p.expect_token(.RParen)?
+            .Check(expr)
+        } else if p.parse_keyword(.AutoIncrement) {
+            .AutoIncrement
+        } else if p.parse_keyword(.Autoincrement) {
+            .Autoincrement
+        } else if p.parse_keyword(.Generated) {
+            let always: bool = if p.parse_keyword(.Always) {
+                true
+            } else {
+                p.expect_keyword(.By)?
+                p.expect_keyword(.Default)?
+                false
+            }
+            p.expect_keyword(.As)?
+            if p.parse_keyword(.Identity) {
+                .Identity { always }
+            } else {
+                p.expect_token(.LParen)?
+                let expr: Expr = p.parse_expr()?
+                p.expect_token(.RParen)?
+                let stored: bool = if p.parse_keyword(.Stored) {
+                    true
+                } else {
+                    let _ = p.parse_keyword(.Virtual)
+                    false
+                }
+                .Generated { always, expr, stored }
+            }
+        } else if p.parse_keyword(.Collate) {
+            .Collate(p.parse_object_name()?)
+        } else {
+            if cname is .Some(_) {
+                fail Error.parser("expected column constraint after CONSTRAINT name", p.peek_span())
+            }
+            break
+        }
+        options.push(ColumnOptionDef { name: cname, option: opt })
+    }
+    ColumnDef { name, data_type, options }
+}
+
+priv fn Parser.is_column_option_or_end(p: Parser) -> bool {
+    match p.peek_token() {
+        .Comma | .RParen | .SemiColon | .Eof => true,
+        .Word(w) => {
+            if w.quote_style is .Some(_) {
+                false
+            } else {
+                match w.keyword {
+                    .Not | .Null | .Default | .Primary | .Unique | .References | .Check
+                    | .Constraint | .AutoIncrement | .Autoincrement | .Generated | .Collate => true,
+                    _ => false,
+                }
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn Parser.is_table_constraint_start(p: Parser) -> bool {
+    if p.peek_token() is .Word(w) && (w.quote_style is .None) {
+        w.keyword is .Constraint | .Primary | .Unique | .Foreign | .Check
+    } else {
+        false
+    }
+}
+
+priv fn Parser.parse_table_constraint(mut p: Parser) -> TableConstraint fails { Error } {
+    let name: Option<Ident> = if p.parse_keyword(.Constraint) {
+        .Some(p.parse_identifier()?)
+    } else {
+        .None
+    }
+    if p_parse_keywords2(mut p, .Primary, .Key) {
+        let columns: Vec<Ident> = p.parse_parenthesized_ident_list()?
+        .Unique { name, columns, is_primary: true }
+    } else if p.parse_keyword(.Unique) {
+        let _ = p.parse_keyword(.Key) || p.parse_keyword(.Index)
+        let columns: Vec<Ident> = p.parse_parenthesized_ident_list()?
+        .Unique { name, columns, is_primary: false }
+    } else if p_parse_keywords2(mut p, .Foreign, .Key) {
+        let columns: Vec<Ident> = p.parse_parenthesized_ident_list()?
+        p.expect_keyword(.References)?
+        let foreign_table: ObjectName = p.parse_object_name()?
+        let referred_columns: Vec<Ident> = if p.peek_token() is .LParen {
+            p.parse_parenthesized_ident_list()?
+        } else {
+            []
+        }
+        let (on_delete, on_update) = p.parse_fk_actions()?
+        .ForeignKey { name, columns, foreign_table, referred_columns, on_delete, on_update }
+    } else if p.parse_keyword(.Check) {
+        p.expect_token(.LParen)?
+        let expr: Expr = p.parse_expr()?
+        p.expect_token(.RParen)?
+        .Check { name, expr }
+    } else {
+        fail Error.parser("expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK", p.peek_span())
+    }
+}
+
+priv fn Parser.parse_create_table(mut p: Parser, temporary: bool) -> CreateTableStmt fails { Error } {
+    let if_not_exists: bool = p_parse_keywords3(mut p, .If, .Not, .Exists)
+    let name: ObjectName = p.parse_object_name()?
+    let columns: Vec<ColumnDef> = []
+    let constraints: Vec<TableConstraint> = []
+
+    if p.consume_token(.LParen) {
+        if !p.consume_token(.RParen) {
+            while true {
+                if p.is_table_constraint_start() {
+                    constraints.push(p.parse_table_constraint()?)
+                } else {
+                    columns.push(p.parse_column_def()?)
+                }
+                if !p.consume_token(.Comma) {
+                    break
+                }
+                if p.peek_token() is .RParen {
+                    break
+                }
+            }
+            p.expect_token(.RParen)?
+        }
+    }
+
+    let query: Option<Box<Query>> = if p.parse_keyword(.As) {
+        .Some(Box.new(p.parse_query()?))
+    } else if p.peek_keyword(.Select) {
+        .Some(Box.new(p.parse_query()?))
+    } else {
+        .None
+    }
+
+    CreateTableStmt { temporary, if_not_exists, name, columns, constraints, query }
+}
+
+priv fn Parser.parse_create_index(mut p: Parser, unique: bool) -> CreateIndexStmt fails { Error } {
+    let concurrently: bool = p.parse_keyword(.Concurrently)
+    let if_not_exists: bool = p_parse_keywords3(mut p, .If, .Not, .Exists)
+    let name: Option<ObjectName> = if p.peek_keyword(.On) {
+        .None
+    } else {
+        .Some(p.parse_object_name()?)
+    }
+    p.expect_keyword(.On)?
+    let table_name: ObjectName = p.parse_object_name()?
+    let using: Option<Ident> = if p.parse_keyword(.Using) {
+        .Some(p.parse_identifier()?)
+    } else {
+        .None
+    }
+    p.expect_token(.LParen)?
+    let columns: Vec<OrderByExpr> = p_parse_order_by_expr_list(mut p)?
+    p.expect_token(.RParen)?
+    let predicate: Option<Expr> = if p.parse_keyword(.Where) {
+        .Some(p.parse_expr()?)
+    } else {
+        .None
+    }
+    CreateIndexStmt { unique, concurrently, if_not_exists, name, table_name, using, columns, predicate }
+}
+
+priv fn Parser.parse_create_view(
+    mut p: Parser,
+    or_replace: bool,
+    temporary: bool,
+    materialized: bool,
+) -> CreateViewStmt fails { Error } {
+    let if_not_exists: bool = p_parse_keywords3(mut p, .If, .Not, .Exists)
+    let name: ObjectName = p.parse_object_name()?
+    let columns: Vec<Ident> = if p.peek_token() is .LParen {
+        p.parse_parenthesized_ident_list()?
+    } else {
+        []
+    }
+    p.expect_keyword(.As)?
+    let query: Query = p.parse_query()?
+    CreateViewStmt { or_replace, temporary, materialized, if_not_exists, name, columns, query: Box.new(move query) }
+}
+
+priv fn p_parse_alter(mut p: Parser) -> Statement fails { Error } {
+    p.expect_keyword(.Alter)?
+    p.expect_keyword(.Table)?
+    let if_exists: bool = p_parse_keywords2(mut p, .If, .Exists)
+    let name: ObjectName = p.parse_object_name()?
+    let operations: Vec<AlterTableOperation> = []
+    while true {
+        operations.push(p.parse_alter_table_operation()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    .AlterTable(AlterTableStmt { if_exists, name, operations })
+}
+
+priv fn Parser.parse_alter_table_operation(mut p: Parser) -> AlterTableOperation fails { Error } {
+    if p.parse_keyword(.Add) {
+        if p.is_table_constraint_start() {
+            return .AddConstraint(p.parse_table_constraint()?)
+        }
+        let _ = p.parse_keyword(.Column)
+        let if_not_exists: bool = p_parse_keywords3(mut p, .If, .Not, .Exists)
+        let column_def: ColumnDef = p.parse_column_def()?
+        return .AddColumn { if_not_exists, column_def }
+    }
+    if p.parse_keyword(.Drop) {
+        if p.parse_keyword(.Constraint) {
+            let if_exists: bool = p_parse_keywords2(mut p, .If, .Exists)
+            let name: Ident = p.parse_identifier()?
+            let cascade: bool = p.parse_keyword(.Cascade)
+            let _ = p.parse_keyword(.Restrict)
+            return .DropConstraint { name, if_exists, cascade }
+        }
+        let _ = p.parse_keyword(.Column)
+        let if_exists: bool = p_parse_keywords2(mut p, .If, .Exists)
+        let column_name: Ident = p.parse_identifier()?
+        let cascade: bool = p.parse_keyword(.Cascade)
+        let _ = p.parse_keyword(.Restrict)
+        return .DropColumn { column_name, if_exists, cascade }
+    }
+    if p.parse_keyword(.Rename) {
+        if p.parse_keyword(.To) {
+            let table_name: ObjectName = p.parse_object_name()?
+            return .RenameTable { table_name }
+        }
+        let _ = p.parse_keyword(.Column)
+        let old_column_name: Ident = p.parse_identifier()?
+        p.expect_keyword(.To)?
+        let new_column_name: Ident = p.parse_identifier()?
+        return .RenameColumn { old_column_name, new_column_name }
+    }
+    fail Error.parser("expected ADD, DROP, or RENAME in ALTER TABLE", p.peek_span())
+}
+
+priv fn p_parse_drop(mut p: Parser) -> DropStmt fails { Error } {
+    p.expect_keyword(.Drop)?
+    let object_type: ObjectType = if p.parse_keyword(.Table) {
+        .Table
+    } else if p.parse_keyword(.View) {
+        .View
+    } else if p_parse_keywords2(mut p, .Materialized, .View) {
+        .MaterializedView
+    } else if p.parse_keyword(.Index) {
+        .Index
+    } else {
+        fail Error.parser("expected TABLE, VIEW, MATERIALIZED VIEW, or INDEX after DROP", p.peek_span())
+    }
+    let concurrently: bool = p.parse_keyword(.Concurrently)
+    let if_exists: bool = p_parse_keywords2(mut p, .If, .Exists)
+    let names: Vec<ObjectName> = []
+    while true {
+        names.push(p.parse_object_name()?)
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    let cascade: bool = p.parse_keyword(.Cascade)
+    let restrict: bool = p.parse_keyword(.Restrict)
+    DropStmt { object_type, concurrently, if_exists, names, cascade, restrict }
+}
+
+priv fn Parser.parse_transaction_modes(mut p: Parser) -> Vec<TransactionMode> fails { Error } {
+    let modes: Vec<TransactionMode> = []
+    while true {
+        if p_parse_keywords2(mut p, .Read, .Only) {
+            modes.push(.ReadOnly)
+        } else if p_parse_keywords2(mut p, .Read, .Write) {
+            modes.push(.ReadWrite)
+        } else if p_parse_keywords2(mut p, .Isolation, .Level) {
+            let lvl: IsolationLevel = if p_parse_keywords2(mut p, .Read, .Uncommitted) {
+                .ReadUncommitted
+            } else if p_parse_keywords2(mut p, .Read, .Committed) {
+                .ReadCommitted
+            } else if p_parse_keywords2(mut p, .Repeatable, .Read) {
+                .RepeatableRead
+            } else if p.parse_keyword(.Serializable) {
+                .Serializable
+            } else {
+                fail Error.parser("expected transaction isolation level", p.peek_span())
+            }
+            modes.push(.IsolationLevel(lvl))
+        } else {
+            break
+        }
+        if !p.consume_token(.Comma) {
+            break
+        }
+    }
+    modes
+}
+
+priv fn p_parse_begin(mut p: Parser) -> StartTransactionStmt fails { Error } {
+    p.expect_keyword(.Begin)?
+    let modifier: Option<TransactionModifier> = if p.parse_keyword(.Deferred) {
+        .Some(.Deferred)
+    } else if p.parse_keyword(.Immediate) {
+        .Some(.Immediate)
+    } else if p.parse_keyword(.Exclusive) {
+        .Some(.Exclusive)
+    } else {
+        .None
+    }
+    let _ = p.parse_keyword(.Transaction) || p.parse_keyword(.Work)
+    let modes: Vec<TransactionMode> = p.parse_transaction_modes()?
+    StartTransactionStmt { kind: .Begin, modifier, modes }
+}
+
+priv fn p_parse_start_transaction(mut p: Parser) -> StartTransactionStmt fails { Error } {
+    p.expect_keyword(.Start)?
+    p.expect_keyword(.Transaction)?
+    let modes: Vec<TransactionMode> = p.parse_transaction_modes()?
+    StartTransactionStmt { kind: .StartTransaction, modifier: .None, modes }
+}
+
+priv fn p_parse_commit(mut p: Parser) -> CommitStmt fails { Error } {
+    p.expect_keyword(.Commit)?
+    let _ = p.parse_keyword(.Transaction) || p.parse_keyword(.Work)
+    let chain: bool = if p_parse_keywords2(mut p, .And, .Chain) {
+        true
+    } else {
+        let _ = p_parse_keywords3(mut p, .And, .No, .Chain)
+        false
+    }
+    CommitStmt { chain }
+}
+
+priv fn p_parse_rollback(mut p: Parser) -> RollbackStmt fails { Error } {
+    p.expect_keyword(.Rollback)?
+    let _ = p.parse_keyword(.Transaction) || p.parse_keyword(.Work)
+    let savepoint: Option<Ident> = if p.parse_keyword(.To) {
+        let _ = p.parse_keyword(.Savepoint)
+        .Some(p.parse_identifier()?)
+    } else {
+        .None
+    }
+    let chain: bool = if p_parse_keywords2(mut p, .And, .Chain) {
+        true
+    } else {
+        let _ = p_parse_keywords3(mut p, .And, .No, .Chain)
+        false
+    }
+    RollbackStmt { savepoint, chain }
+}
+
+priv fn p_parse_savepoint(mut p: Parser) -> Statement fails { Error } {
+    p.expect_keyword(.Savepoint)?
+    .Savepoint { name: p.parse_identifier()? }
+}
+
+priv fn p_parse_release_savepoint(mut p: Parser) -> Statement fails { Error } {
+    p.expect_keyword(.Release)?
+    let _ = p.parse_keyword(.Savepoint)
+    .ReleaseSavepoint { name: p.parse_identifier()? }
+}
+
+priv fn p_parse_explain(mut p: Parser) -> ExplainStmt fails { Error } {
+    p.expect_keyword(.Explain)?
+    let query_plan: bool = false
+    let analyze: bool = false
+    let verbose: bool = false
+    let format: Option<Ident> = .None
+
+    if p_parse_keywords2(mut p, .Query, .Plan) {
+        query_plan = true
+    } else if p.consume_token(.LParen) {
+        // PostgreSQL `EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ...`
+        while !p.consume_token(.RParen) {
+            if p.parse_keyword(.Analyze) || p.parse_keyword(.Analyse) {
+                analyze = if p.parse_keyword(.False) { false } else { let _ = p.parse_keyword(.True); true }
+            } else if p.parse_keyword(.Verbose) {
+                verbose = if p.parse_keyword(.False) { false } else { let _ = p.parse_keyword(.True); true }
+            } else if p.parse_keyword(.Format) {
+                format = .Some(p.parse_identifier()?)
+            } else {
+                let _ = p.parse_identifier()?
+                let _ = p.parse_keyword(.True) || p.parse_keyword(.False)
+            }
+            if !p.consume_token(.Comma) {
+                p.expect_token(.RParen)?
+                break
+            }
+        }
+    } else {
+        while true {
+            if p.parse_keyword(.Analyze) || p.parse_keyword(.Analyse) {
+                analyze = true
+            } else if p.parse_keyword(.Verbose) {
+                verbose = true
+            } else if p.parse_keyword(.Format) {
+                format = .Some(p.parse_identifier()?)
+            } else {
+                break
+            }
+        }
+    }
+
+    let stmt: Statement = p.parse_statement()?
+    ExplainStmt { query_plan, analyze, verbose, format, statement: Box.new(move stmt) }
+}

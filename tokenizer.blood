@@ -1,0 +1,773 @@
+/// Multi-dialect SQL tokenizer with exact `(line, column)` spans, nested block comments,
+/// dialect-aware delimited identifiers, escape/dollar-quoted strings, numbers, and placeholders.
+namespace sqlparser
+
+/// A parsed SQL word (unquoted keyword/identifier or delimited identifier).
+@derive(Eq, Show)
+pub struct Word {
+    pub value: str
+    pub quote_style: Option<u8>
+    pub keyword: Keyword
+}
+
+/// Construct an unquoted word with automatic keyword classification.
+pub fn Word.unquoted(value: str) -> Word {
+    let kw: Keyword = lookup_keyword(value)
+    Word { value: value.clone(), quote_style: .None, keyword: kw }
+}
+
+/// Construct a quoted (delimited) identifier word.
+pub fn Word.quoted(value: str, quote: u8) -> Word {
+    Word { value: value.clone(), quote_style: .Some(quote), keyword: .NoKeyword }
+}
+
+/// Lexical token kinds produced by the SQL tokenizer.
+@derive(Eq, Show)
+pub enum Token {
+    Eof
+    Word(Word)
+    Number { value: str, is_long: bool }
+    SingleQuotedString(str)
+    EscapedStringLiteral(str)
+    DollarQuotedString { value: str, tag: Option<str> }
+    DoubleQuotedString(str)
+    HexStringLiteral(str)
+    NationalStringLiteral(str)
+    Placeholder(str)
+    // Punctuation
+    Comma
+    SemiColon
+    Period
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Colon
+    DoubleColon
+    // Arithmetic & bitwise
+    Plus
+    Minus
+    Mul
+    Div
+    Mod
+    Caret
+    Ampersand
+    Pipe
+    Tilde
+    ExclamationMark
+    Sharp
+    AtSign
+    ShiftLeft
+    ShiftRight
+    StringConcat
+    // Comparison & logical
+    Eq
+    Neq
+    Lt
+    Gt
+    LtEq
+    GtEq
+    Spaceship
+    DoubleAmpersand
+    // PostgreSQL JSON & regex operators
+    Arrow
+    LongArrow
+    HashArrow
+    HashLongArrow
+    AtArrow
+    ArrowAt
+    HashMinus
+    AtQuestion
+    AtAt
+    Question
+    QuestionAnd
+    QuestionPipe
+    TildeStar
+    ExclamationMarkTilde
+    ExclamationMarkTildeStar
+    CaretAt
+    Assignment
+    RArrow
+}
+
+/// A token paired with its exact source span.
+@derive(Eq, Show)
+pub struct TokenWithSpan {
+    pub token: Token
+    pub span: Span
+}
+
+priv struct Lexer {
+    pub dialect: Dialect
+    pub src: str
+    pub pos: u64
+    pub line: u64
+    pub col: u64
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ident_start(d: Dialect, b: u8) -> bool {
+    if is_ascii_alpha(b) || b == '_' {
+        return true
+    }
+    if b >= 0x80u8 {
+        return !(d is .Ansi)
+    }
+    match d {
+        .Generic => b == '#',
+        .MySql => b == '$',
+        _ => false,
+    }
+}
+
+priv fn is_ident_part(d: Dialect, b: u8) -> bool {
+    if is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' {
+        return true
+    }
+    if b >= 0x80u8 {
+        return !(d is .Ansi)
+    }
+    match d {
+        .Generic => b == '$' || b == '#' || b == '@',
+        .PostgreSql => b == '$',
+        .Sqlite => b == '$',
+        .MySql => b == '$',
+        .Ansi => false,
+    }
+}
+
+priv fn is_dollar_tag_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_' || b >= 0x80u8
+}
+
+priv fn is_dollar_tag_part(b: u8) -> bool {
+    is_dollar_tag_start(b) || is_ascii_digit(b)
+}
+
+priv fn Lexer.loc(l: Lexer) -> Location {
+    Location.at(l.line, l.col, l.pos)
+}
+
+priv fn Lexer.eof(l: Lexer) -> bool {
+    l.pos >= l.src.len()
+}
+
+priv fn Lexer.peek(l: Lexer) -> u8 {
+    if l.pos < l.src.len() { l.src.byte(l.pos) } else { 0u8 }
+}
+
+priv fn Lexer.peek_at(l: Lexer, delta: u64) -> u8 {
+    let idx: u64 = l.pos + delta
+    if idx < l.src.len() { l.src.byte(idx) } else { 0u8 }
+}
+
+/// Advance by one byte (handling UTF-8 continuation bytes so `col` counts Unicode scalar columns).
+priv fn Lexer.bump_byte(mut l: Lexer) -> u8 {
+    let b: u8 = l.src.byte(l.pos)
+    l.pos += 1u64
+    if b == '\n' {
+        l.line += 1u64
+        l.col = 1u64
+    } else if (b & 0xC0u8) != 0x80u8 {
+        l.col += 1u64
+    }
+    b
+}
+
+priv fn Lexer.skip_whitespace_and_comments(mut l: Lexer) fails { Error } {
+    while !l.eof() {
+        let b: u8 = l.peek()
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12u8 || b == 11u8 {
+            let _ = l.bump_byte()
+        } else if b == '-' && l.peek_at(1u64) == '-' {
+            let _ = l.bump_byte()
+            let _ = l.bump_byte()
+            while !l.eof() && l.peek() != '\n' {
+                let _ = l.bump_byte()
+            }
+        } else if b == '#' && l.dialect.supports_hash_comment() {
+            let _ = l.bump_byte()
+            while !l.eof() && l.peek() != '\n' {
+                let _ = l.bump_byte()
+            }
+        } else if b == '/' && l.peek_at(1u64) == '*' {
+            l.skip_block_comment()?
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Lexer.skip_block_comment(mut l: Lexer) fails { Error } {
+    let start: Location = l.loc()
+    let _ = l.bump_byte()
+    let _ = l.bump_byte()
+    let depth: u64 = 1u64
+    let nested: bool = l.dialect.supports_nested_comments()
+    while !l.eof() && depth > 0u64 {
+        let b: u8 = l.peek()
+        if nested && b == '/' && l.peek_at(1u64) == '*' {
+            let _ = l.bump_byte()
+            let _ = l.bump_byte()
+            depth += 1u64
+        } else if b == '*' && l.peek_at(1u64) == '/' {
+            let _ = l.bump_byte()
+            let _ = l.bump_byte()
+            depth -= 1u64
+        } else {
+            let _ = l.bump_byte()
+        }
+    }
+    if depth > 0u64 {
+        fail Error.tokenizer("unterminated block comment", Span.new(start, l.loc()))
+    }
+}
+
+priv fn Lexer.scan_quoted_string(
+    mut l: Lexer,
+    quote: u8,
+    allow_backslash: bool,
+    start: Location,
+) -> str fails { Error } {
+    let _ = l.bump_byte() // opening quote
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let closed: bool = false
+    while !l.eof() {
+        let b: u8 = l.peek()
+        if allow_backslash && b == '\\' {
+            let _ = l.bump_byte()
+            if l.eof() {
+                fail Error.tokenizer("unterminated string escape", Span.new(start, l.loc()))
+            }
+            let esc: u8 = l.bump_byte()
+            match esc {
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                'b' => out.push_byte(8u8),
+                'f' => out.push_byte(12u8),
+                '0' => out.push_byte(0u8),
+                '\\' => out.push_byte('\\'),
+                '\'' => out.push_byte('\''),
+                '"' => out.push_byte('"'),
+                _ => out.push_byte(esc),
+            }
+        } else if b == quote {
+            let _ = l.bump_byte()
+            if !l.eof() && l.peek() == quote {
+                let _ = l.bump_byte()
+                out.push_byte(quote)
+            } else {
+                closed = true
+                break
+            }
+        } else {
+            out.push_byte(l.bump_byte())
+        }
+    }
+    if !closed {
+        fail Error.tokenizer("unterminated string literal", Span.new(start, l.loc()))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Error.tokenizer("invalid utf-8 in string literal", Span.new(start, l.loc())),
+    }
+}
+
+priv fn Lexer.scan_delimited_ident(mut l: Lexer, quote_open: u8, start: Location) -> Word fails { Error } {
+    let quote_close: u8 = if quote_open == '[' { ']' } else { quote_open }
+    let _ = l.bump_byte() // opening delimiter
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let closed: bool = false
+    while !l.eof() {
+        let b: u8 = l.peek()
+        if b == quote_close {
+            let _ = l.bump_byte()
+            if !l.eof() && l.peek() == quote_close {
+                let _ = l.bump_byte()
+                out.push_byte(quote_close)
+            } else {
+                closed = true
+                break
+            }
+        } else {
+            out.push_byte(l.bump_byte())
+        }
+    }
+    if !closed {
+        fail Error.tokenizer("unterminated delimited identifier", Span.new(start, l.loc()))
+    }
+    let val: str = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Error.tokenizer("invalid utf-8 in identifier", Span.new(start, l.loc())),
+    }
+    Word.quoted(val, quote_open)
+}
+
+priv fn Lexer.try_scan_dollar_quoted(mut l: Lexer, start: Location) -> Option<Token> fails { Error } {
+    // Expect l.peek() == '$'
+    let n: u64 = l.src.len()
+    let p: u64 = l.pos + 1u64
+    let tag_start: u64 = p
+    if p < n && l.src.byte(p) == '$' {
+        // Anonymous $$...$$
+        let _ = l.bump_byte()
+        let _ = l.bump_byte()
+        let content_start: u64 = l.pos
+        while !l.eof() {
+            if l.peek() == '$' && l.peek_at(1u64) == '$' {
+                let val: str = l.src[content_start..l.pos].clone()
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                return .Some(.DollarQuotedString { value: val, tag: .None })
+            }
+            let _ = l.bump_byte()
+        }
+        fail Error.tokenizer("unterminated dollar-quoted string", Span.new(start, l.loc()))
+    }
+    if p < n && is_dollar_tag_start(l.src.byte(p)) {
+        p += 1u64
+        while p < n && is_dollar_tag_part(l.src.byte(p)) {
+            p += 1u64
+        }
+        if p < n && l.src.byte(p) == '$' {
+            let tag: str = l.src[tag_start..p].clone()
+            let delim: str = "$$${tag}$$"
+            // Advance past opening $tag$
+            let open_len: u64 = delim.len()
+            for _ in 0u64..open_len {
+                let _ = l.bump_byte()
+            }
+            let content_start: u64 = l.pos
+            while !l.eof() {
+                if l.peek() == '$' && l.pos + open_len <= n {
+                    let candidate: view str = l.src[l.pos..(l.pos + open_len)]
+                    if candidate == delim {
+                        let val: str = l.src[content_start..l.pos].clone()
+                        for _ in 0u64..open_len {
+                            let _ = l.bump_byte()
+                        }
+                        return .Some(.DollarQuotedString { value: val, tag: .Some(tag) })
+                    }
+                }
+                let _ = l.bump_byte()
+            }
+            fail Error.tokenizer("unterminated dollar-quoted string", Span.new(start, l.loc()))
+        }
+    }
+    .None
+}
+
+priv fn Lexer.scan_number(mut l: Lexer, start: Location) -> Token fails { Error } {
+    let allow_us: bool = l.dialect.supports_numeric_literal_underscores()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Check hex literal 0x... / 0X...
+    if l.peek() == '0' && (l.peek_at(1u64) == 'x' || l.peek_at(1u64) == 'X') {
+        out.push_byte(l.bump_byte())
+        out.push_byte(l.bump_byte())
+        let digits: u64 = 0u64
+        while !l.eof() {
+            let b: u8 = l.peek()
+            if is_hex_digit(b) {
+                out.push_byte(l.bump_byte())
+                digits += 1u64
+            } else if allow_us && b == '_' {
+                let _ = l.bump_byte()
+            } else {
+                break
+            }
+        }
+        if digits == 0u64 {
+            fail Error.tokenizer("expected hex digits after 0x", Span.new(start, l.loc()))
+        }
+        let s: str = out.to_str() ?? ""
+        return .Number { value: s, is_long: false }
+    }
+
+    let seen_dot: bool = false
+    if l.peek() == '.' {
+        seen_dot = true
+        out.push_byte(l.bump_byte())
+    }
+    while !l.eof() {
+        let b: u8 = l.peek()
+        if is_ascii_digit(b) {
+            out.push_byte(l.bump_byte())
+        } else if allow_us && b == '_' {
+            let _ = l.bump_byte()
+        } else if b == '.' && !seen_dot && l.peek_at(1u64) != '.' {
+            seen_dot = true
+            out.push_byte(l.bump_byte())
+        } else {
+            break
+        }
+    }
+
+    // Scientific notation exponent: e[+-]?digits
+    if !l.eof() && (l.peek() == 'e' || l.peek() == 'E') {
+        let next1: u8 = l.peek_at(1u64)
+        let has_exp: bool = is_ascii_digit(next1)
+            || ((next1 == '+' || next1 == '-') && is_ascii_digit(l.peek_at(2u64)))
+        if has_exp {
+            out.push_byte(l.bump_byte())
+            if l.peek() == '+' || l.peek() == '-' {
+                out.push_byte(l.bump_byte())
+            }
+            while !l.eof() {
+                let b: u8 = l.peek()
+                if is_ascii_digit(b) {
+                    out.push_byte(l.bump_byte())
+                } else if allow_us && b == '_' {
+                    let _ = l.bump_byte()
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let is_long: bool = false
+    if !l.eof() && l.peek() == 'L' {
+        let _ = l.bump_byte()
+        is_long = true
+    }
+    let val: str = out.to_str() ?? ""
+    .Number { value: val, is_long }
+}
+
+priv fn Lexer.scan_word_or_prefixed_string(mut l: Lexer, start: Location) -> Token fails { Error } {
+    let b: u8 = l.peek()
+    // Prefixed strings: E'...', X'...', N'...'
+    if l.peek_at(1u64) == '\'' {
+        if (b == 'E' || b == 'e') && l.dialect.supports_escape_string() {
+            let _ = l.bump_byte()
+            let s: str = l.scan_quoted_string('\'', true, start)?
+            return .EscapedStringLiteral(s)
+        }
+        if b == 'X' || b == 'x' {
+            let _ = l.bump_byte()
+            let s: str = l.scan_quoted_string('\'', false, start)?
+            return .HexStringLiteral(s)
+        }
+        if b == 'N' || b == 'n' {
+            let _ = l.bump_byte()
+            let s: str = l.scan_quoted_string('\'', false, start)?
+            return .NationalStringLiteral(s)
+        }
+    }
+    let word_start: u64 = l.pos
+    let _ = l.bump_byte()
+    while !l.eof() && is_ident_part(l.dialect, l.peek()) {
+        let _ = l.bump_byte()
+    }
+    let text: str = l.src[word_start..l.pos].clone()
+    .Word(Word.unquoted(text))
+}
+
+priv fn Lexer.next_token(mut l: Lexer) -> TokenWithSpan fails { Error } {
+    l.skip_whitespace_and_comments()?
+    let start: Location = l.loc()
+    if l.eof() {
+        return TokenWithSpan { token: .Eof, span: Span.new(start, start) }
+    }
+
+    let b: u8 = l.peek()
+
+    // Single-quoted string literal
+    if b == '\'' {
+        let s: str = l.scan_quoted_string('\'', l.dialect.supports_string_literal_backslash_escape(), start)?
+        return TokenWithSpan { token: .SingleQuotedString(s), span: Span.new(start, l.loc()) }
+    }
+
+    // Delimited identifier ("id", `id`, [id]) according to dialect
+    if l.dialect.is_delimited_identifier_start(b) {
+        let w: Word = l.scan_delimited_ident(b, start)?
+        return TokenWithSpan { token: .Word(w), span: Span.new(start, l.loc()) }
+    }
+
+    // Double-quoted string literal (MySQL)
+    if b == '"' && l.dialect.supports_double_quoted_string() {
+        let s: str = l.scan_quoted_string('"', l.dialect.supports_string_literal_backslash_escape(), start)?
+        return TokenWithSpan { token: .DoubleQuotedString(s), span: Span.new(start, l.loc()) }
+    }
+
+    // Dollar-quoted strings ($$...$$, $tag$...$tag$) and $1 placeholders
+    if b == '$' {
+        if l.dialect.supports_dollar_quoted_string() {
+            if l.try_scan_dollar_quoted(start)? is .Some(tok) {
+                return TokenWithSpan { token: tok, span: Span.new(start, l.loc()) }
+            }
+        }
+        if l.dialect.supports_dollar_placeholder() && is_ascii_digit(l.peek_at(1u64)) {
+            let p_start: u64 = l.pos
+            let _ = l.bump_byte()
+            while !l.eof() && is_ascii_digit(l.peek()) {
+                let _ = l.bump_byte()
+            }
+            let ph: str = l.src[p_start..l.pos].clone()
+            return TokenWithSpan { token: .Placeholder(ph), span: Span.new(start, l.loc()) }
+        }
+    }
+
+    // Numbers (digits or leading `.` followed by digit)
+    if is_ascii_digit(b) || (b == '.' && is_ascii_digit(l.peek_at(1u64))) {
+        let tok: Token = l.scan_number(start)?
+        return TokenWithSpan { token: tok, span: Span.new(start, l.loc()) }
+    }
+
+    // Identifiers, keywords, and prefixed string literals (E'...', X'...', N'...')
+    if is_ident_start(l.dialect, b) {
+        let tok: Token = l.scan_word_or_prefixed_string(start)?
+        return TokenWithSpan { token: tok, span: Span.new(start, l.loc()) }
+    }
+
+    // Operators, placeholders, and punctuation
+    let b1: u8 = l.peek_at(1u64)
+    let b2: u8 = l.peek_at(2u64)
+
+    let tok: Token = match b {
+        '(' => { let _ = l.bump_byte(); .LParen },
+        ')' => { let _ = l.bump_byte(); .RParen },
+        '[' => { let _ = l.bump_byte(); .LBracket },
+        ']' => { let _ = l.bump_byte(); .RBracket },
+        '{' => { let _ = l.bump_byte(); .LBrace },
+        '}' => { let _ = l.bump_byte(); .RBrace },
+        ',' => { let _ = l.bump_byte(); .Comma },
+        ';' => { let _ = l.bump_byte(); .SemiColon },
+        '.' => { let _ = l.bump_byte(); .Period },
+        '+' => { let _ = l.bump_byte(); .Plus },
+        '*' => { let _ = l.bump_byte(); .Mul },
+        '/' => { let _ = l.bump_byte(); .Div },
+        '%' => { let _ = l.bump_byte(); .Mod },
+        '-' => {
+            let _ = l.bump_byte()
+            if b1 == '>' {
+                let _ = l.bump_byte()
+                if b2 == '>' {
+                    let _ = l.bump_byte()
+                    .LongArrow
+                } else {
+                    .Arrow
+                }
+            } else {
+                .Minus
+            }
+        },
+        '=' => {
+            let _ = l.bump_byte()
+            if b1 == '>' {
+                let _ = l.bump_byte()
+                .RArrow
+            } else {
+                .Eq
+            }
+        },
+        '<' => {
+            let _ = l.bump_byte()
+            if b1 == '=' {
+                let _ = l.bump_byte()
+                if b2 == '>' {
+                    let _ = l.bump_byte()
+                    .Spaceship
+                } else {
+                    .LtEq
+                }
+            } else if b1 == '>' {
+                let _ = l.bump_byte()
+                .Neq
+            } else if b1 == '<' {
+                let _ = l.bump_byte()
+                .ShiftLeft
+            } else if b1 == '@' {
+                let _ = l.bump_byte()
+                .ArrowAt
+            } else {
+                .Lt
+            }
+        },
+        '>' => {
+            let _ = l.bump_byte()
+            if b1 == '=' {
+                let _ = l.bump_byte()
+                .GtEq
+            } else if b1 == '>' {
+                let _ = l.bump_byte()
+                .ShiftRight
+            } else {
+                .Gt
+            }
+        },
+        '!' => {
+            let _ = l.bump_byte()
+            if b1 == '=' {
+                let _ = l.bump_byte()
+                .Neq
+            } else if b1 == '~' {
+                let _ = l.bump_byte()
+                if b2 == '*' {
+                    let _ = l.bump_byte()
+                    .ExclamationMarkTildeStar
+                } else {
+                    .ExclamationMarkTilde
+                }
+            } else {
+                .ExclamationMark
+            }
+        },
+        '|' => {
+            let _ = l.bump_byte()
+            if b1 == '|' {
+                let _ = l.bump_byte()
+                .StringConcat
+            } else {
+                .Pipe
+            }
+        },
+        '&' => {
+            let _ = l.bump_byte()
+            if b1 == '&' {
+                let _ = l.bump_byte()
+                .DoubleAmpersand
+            } else {
+                .Ampersand
+            }
+        },
+        ':' => {
+            if b1 == ':' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .DoubleColon
+            } else if b1 == '=' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .Assignment
+            } else if l.dialect.supports_colon_placeholder() && (is_ascii_alpha(b1) || b1 == '_') {
+                let p_start: u64 = l.pos
+                let _ = l.bump_byte()
+                while !l.eof() && (is_ascii_alpha(l.peek()) || is_ascii_digit(l.peek()) || l.peek() == '_') {
+                    let _ = l.bump_byte()
+                }
+                .Placeholder(l.src[p_start..l.pos].clone())
+            } else {
+                let _ = l.bump_byte()
+                .Colon
+            }
+        },
+        '?' => {
+            if b1 == '&' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .QuestionAnd
+            } else if b1 == '|' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .QuestionPipe
+            } else if is_ascii_digit(b1) {
+                let p_start: u64 = l.pos
+                let _ = l.bump_byte()
+                while !l.eof() && is_ascii_digit(l.peek()) {
+                    let _ = l.bump_byte()
+                }
+                .Placeholder(l.src[p_start..l.pos].clone())
+            } else {
+                let _ = l.bump_byte()
+                .Placeholder("?")
+            }
+        },
+        '#' => {
+            let _ = l.bump_byte()
+            if b1 == '>' {
+                let _ = l.bump_byte()
+                if b2 == '>' {
+                    let _ = l.bump_byte()
+                    .HashLongArrow
+                } else {
+                    .HashArrow
+                }
+            } else if b1 == '-' {
+                let _ = l.bump_byte()
+                .HashMinus
+            } else {
+                .Sharp
+            }
+        },
+        '@' => {
+            if b1 == '>' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .AtArrow
+            } else if b1 == '?' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .AtQuestion
+            } else if b1 == '@' {
+                let _ = l.bump_byte()
+                let _ = l.bump_byte()
+                .AtAt
+            } else if is_ascii_alpha(b1) || b1 == '_' {
+                let p_start: u64 = l.pos
+                let _ = l.bump_byte()
+                while !l.eof() && (is_ascii_alpha(l.peek()) || is_ascii_digit(l.peek()) || l.peek() == '_') {
+                    let _ = l.bump_byte()
+                }
+                .Placeholder(l.src[p_start..l.pos].clone())
+            } else {
+                let _ = l.bump_byte()
+                .AtSign
+            }
+        },
+        '~' => {
+            let _ = l.bump_byte()
+            if b1 == '*' {
+                let _ = l.bump_byte()
+                .TildeStar
+            } else {
+                .Tilde
+            }
+        },
+        '^' => {
+            let _ = l.bump_byte()
+            if b1 == '@' {
+                let _ = l.bump_byte()
+                .CaretAt
+            } else {
+                .Caret
+            }
+        },
+        _ => {
+            let _ = l.bump_byte()
+            fail Error.tokenizer("unexpected character in SQL input", Span.new(start, l.loc()))
+        },
+    }
+    TokenWithSpan { token: tok, span: Span.new(start, l.loc()) }
+}
+
+/// Tokenize SQL text for the given `dialect`, returning all tokens with spans (ending with `Token.Eof`).
+pub fn tokenize(dialect: Dialect, sql: str) -> Vec<TokenWithSpan> fails { Error } {
+    let l: Lexer = Lexer { dialect, src: sql.clone(), pos: 0u64, line: 1u64, col: 1u64 }
+    let tokens: Vec<TokenWithSpan> = []
+    while true {
+        let tw: TokenWithSpan = l.next_token()?
+        let is_eof: bool = tw.token is .Eof
+        tokens.push(move tw)
+        if is_eof {
+            break
+        }
+    }
+    tokens
+}

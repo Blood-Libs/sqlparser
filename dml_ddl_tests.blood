@@ -1,0 +1,107 @@
+/// DML (`INSERT`, `UPDATE`, `DELETE`), DDL (`CREATE TABLE/INDEX/VIEW`, `ALTER TABLE`, `DROP`),
+/// transaction control, and `EXPLAIN` round-trip tests.
+namespace sqlparser
+
+test "dml insert values select default on conflict on duplicate key returning" {
+    let _ = verified_all_dialects("INSERT INTO users (name, email) VALUES ('Alice', 'a@example.com'), ('Bob', 'b@example.com')")?
+    let _ = verified_all_dialects("INSERT INTO archive (id, payload) SELECT id, payload FROM events WHERE created_at < DATE '2026-01-01'")?
+    let _ = verified_all_dialects("INSERT INTO counters DEFAULT VALUES")?
+
+    // PostgreSQL ON CONFLICT DO NOTHING / DO UPDATE + RETURNING
+    let _ = verified_stmt(.PostgreSql, r"INSERT INTO users (email, name) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING RETURNING id")?
+    let _ = verified_stmt(.PostgreSql, r"INSERT INTO users (email, name) VALUES ($1, $2) ON CONFLICT (email) WHERE active = true DO UPDATE SET name = EXCLUDED.name, updated_at = NOW() WHERE users.active = true RETURNING id, email")?
+    let _ = verified_stmt(.PostgreSql, r"INSERT INTO users (email) VALUES ($1) ON CONFLICT ON CONSTRAINT users_email_key DO NOTHING RETURNING *")?
+
+    // MySQL INSERT IGNORE + ON DUPLICATE KEY UPDATE
+    let _ = verified_stmt(.MySql, "INSERT IGNORE INTO kv (`k`, `v`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)")?
+
+    // SQLite INSERT OR REPLACE / INSERT OR IGNORE / REPLACE INTO
+    let _ = verified_stmt(.Sqlite, "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?) RETURNING k")?
+    let _ = verified_stmt(.Sqlite, "INSERT OR IGNORE INTO users (id, name) VALUES (?1, ?2)")?
+    let _ = verified_stmt_canonical(.Sqlite, "REPLACE INTO kv (k, v) VALUES ('a', 'b')", "INSERT OR REPLACE INTO kv (k, v) VALUES ('a', 'b')")?
+}
+
+test "dml update with from where order limit returning" {
+    let _ = verified_all_dialects("UPDATE users SET active = false, retries = retries + 1 WHERE id = 42")?
+    let _ = verified_stmt(.PostgreSql, "UPDATE orders AS o SET status = 'paid' FROM payments AS p WHERE o.id = p.order_id AND p.confirmed = true RETURNING o.id, o.status")?
+    let _ = verified_stmt(.MySql, "UPDATE items SET stock = stock - 1 WHERE sku = ? ORDER BY id ASC LIMIT 1")?
+    let _ = verified_all_dialects("UPDATE settings SET value = 'on'")?
+}
+
+test "dml delete with using where order limit returning" {
+    let _ = verified_all_dialects("DELETE FROM sessions WHERE expires_at < NOW()")?
+    let _ = verified_stmt(.PostgreSql, "DELETE FROM orders USING customers WHERE orders.customer_id = customers.id AND customers.banned = true RETURNING orders.id")?
+    let _ = verified_stmt(.MySql, "DELETE FROM logs WHERE level = 'debug' ORDER BY id ASC LIMIT 1000")?
+    let _ = verified_all_dialects("DELETE FROM temp_cache")?
+}
+
+test "ddl create table constraints foreign keys generated and sqlite untyped" {
+    let pg_ddl: str = "CREATE TABLE IF NOT EXISTS public.orders (id BIGSERIAL PRIMARY KEY, user_id UUID NOT NULL REFERENCES public.users (id) ON DELETE CASCADE ON UPDATE NO ACTION, total NUMERIC(12, 2) NOT NULL DEFAULT 0.00 CHECK (total >= 0), tags TEXT[] DEFAULT ARRAY[]::TEXT[], meta JSONB NOT NULL DEFAULT '{}'::JSONB, created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(), CONSTRAINT uq_user_created UNIQUE (user_id, created_at), CONSTRAINT chk_meta CHECK (meta IS NOT NULL))"
+    let _ = verified_stmt(.PostgreSql, pg_ddl)?
+
+    let ansi_ddl: str = "CREATE TEMPORARY TABLE items (id INTEGER NOT NULL, sku VARCHAR(64) UNIQUE, parent_id INTEGER, full_code VARCHAR(128) GENERATED ALWAYS AS (sku || '_v1') STORED, PRIMARY KEY (id), FOREIGN KEY (parent_id) REFERENCES items (id) ON DELETE SET NULL ON UPDATE RESTRICT)"
+    let _ = verified_stmt(.Ansi, ansi_ddl)?
+
+    let sq_ddl: str = "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title, body NOT NULL DEFAULT '')"
+    let _ = verified_stmt(.Sqlite, sq_ddl)?
+
+    let my_ddl: str = "CREATE TABLE `products` (`id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, `active` TINYINT(1) NOT NULL DEFAULT 1)"
+    let _ = verified_stmt(.MySql, my_ddl)?
+
+    let ctas: str = "CREATE TABLE daily_totals AS SELECT day, SUM(amount) AS total FROM sales GROUP BY day"
+    let _ = verified_all_dialects(ctas)?
+}
+
+test "ddl create index partial concurrently using" {
+    let _ = verified_all_dialects("CREATE INDEX idx_users_email ON users (email)")?
+    let _ = verified_stmt(.PostgreSql, "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_active_email ON public.users USING btree (lower(email) ASC NULLS LAST) WHERE deleted_at IS NULL")?
+    let _ = verified_stmt(.Sqlite, "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_open ON orders (user_id, created_at DESC) WHERE status = 'open'")?
+}
+
+test "ddl alter table drop and create view" {
+    let _ = verified_stmt(.PostgreSql, "ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS phone VARCHAR(32) NOT NULL DEFAULT '', DROP COLUMN IF EXISTS legacy CASCADE")?
+    let _ = verified_stmt(.PostgreSql, "ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE")?
+    let _ = verified_stmt(.PostgreSql, "ALTER TABLE orders DROP CONSTRAINT IF EXISTS fk_user CASCADE")?
+    let _ = verified_all_dialects("ALTER TABLE users RENAME COLUMN fullname TO full_name")?
+    let _ = verified_all_dialects("ALTER TABLE old_users RENAME TO users")?
+
+    let _ = verified_all_dialects("DROP TABLE IF EXISTS temp_a, temp_b CASCADE")?
+    let _ = verified_all_dialects("DROP VIEW IF EXISTS v_summary RESTRICT")?
+    let _ = verified_stmt(.PostgreSql, "DROP MATERIALIZED VIEW IF EXISTS mv_sales CASCADE")?
+    let _ = verified_stmt(.PostgreSql, "DROP INDEX CONCURRENTLY IF EXISTS idx_old")?
+
+    let _ = verified_stmt(.PostgreSql, "CREATE OR REPLACE VIEW active_users (id, email) AS SELECT id, email FROM users WHERE active = true")?
+    let _ = verified_stmt(.PostgreSql, "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_daily AS SELECT day, COUNT(*) AS cnt FROM events GROUP BY day")?
+}
+
+test "transactions and explain statements" {
+    let _ = verified_all_dialects("BEGIN")?
+    let _ = verified_stmt(.Sqlite, "BEGIN IMMEDIATE")?
+    let _ = verified_stmt(.Sqlite, "BEGIN EXCLUSIVE")?
+    let _ = verified_stmt(.Sqlite, "BEGIN DEFERRED")?
+    let _ = verified_all_dialects("START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY")?
+    let _ = verified_all_dialects("COMMIT")?
+    let _ = verified_all_dialects("COMMIT AND CHAIN")?
+    let _ = verified_all_dialects("ROLLBACK")?
+    let _ = verified_all_dialects("SAVEPOINT sp1")?
+    let _ = verified_all_dialects("ROLLBACK TO SAVEPOINT sp1")?
+    let _ = verified_all_dialects("RELEASE SAVEPOINT sp1")?
+
+    let _ = verified_all_dialects("EXPLAIN SELECT * FROM users WHERE id = 1")?
+    let _ = verified_stmt(.Sqlite, "EXPLAIN QUERY PLAN SELECT * FROM users WHERE email = ?")?
+    let _ = verified_stmt(.PostgreSql, "EXPLAIN ANALYZE VERBOSE SELECT id FROM orders WHERE total > 100")?
+    let _ = verified_stmt_canonical(
+        .PostgreSql,
+        r"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) DELETE FROM logs WHERE id = $1",
+        r"EXPLAIN ANALYZE VERBOSE FORMAT JSON DELETE FROM logs WHERE id = $1",
+    )?
+}
+
+test "multi statement script parsing and formatting" {
+    let script: str = "BEGIN; INSERT INTO kv (k, v) VALUES ('a', '1'); UPDATE kv SET v = '2' WHERE k = 'a'; COMMIT;"
+    let stmts: Vec<Statement> = parse_sql(.PostgreSql, script)?
+    assert stmts.len() == 4u64
+    let formatted: str = format_statements(stmts.view_of())
+    let reparsed: Vec<Statement> = parse_sql(.PostgreSql, formatted)?
+    assert reparsed == stmts
+}
