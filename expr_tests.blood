@@ -151,3 +151,23 @@ test "expr quantified any some all and dialect operators" {
     let _ = verified_stmt(.MySql, "SELECT 10 DIV 3, a <=> b, !active, (a << 2) | (b >> 1) FROM t")?
     let _ = verified_stmt_canonical(.MySql, "SELECT a && b FROM t", "SELECT a AND b FROM t")?
 }
+
+test "perf_opt_parser_fast_paths_qualified_wildcards_types_and_infix" {
+    // Zero-backtrack function arguments: regular compound idents vs qualified wildcards vs named args
+    let s1: Statement = parse_statement(.PostgreSql, "SELECT COUNT(*), COUNT(u.*), COUNT(public.u.*), SUM(o.total), my_fn(x => o.a + 1) FROM orders o")?
+    assert parse_statement(.PostgreSql, s1.to_sql())? == s1
+
+    // Zero-alloc TIMESTAMPTZ / TIMETZ + array suffixes + custom schema-qualified types
+    let s2: Statement = parse_statement(.PostgreSql, "SELECT x::timestamptz, y::TIMETZ, z::int[][], w::my_schema.my_enum")?
+    assert parse_statement(.PostgreSql, s2.to_sql())? == s2
+    let e_tz: Expr = parse_expr(.PostgreSql, "x::timestamptz(6)")?
+    assert e_tz is .Cast { data_type: .Timestamp { precision: .Some(6u64), tz: .Tz }, pg_style: true, .. }
+
+    // Single-match infix dispatch: IS [NOT] NULL/TRUE/FALSE/UNKNOWN/DISTINCT FROM, NOT IN/BETWEEN/LIKE/ILIKE/SIMILAR TO, AT TIME ZONE, COLLATE, ANY/ALL
+    let s3: Statement = parse_statement(.PostgreSql, "SELECT a FROM t WHERE a IS NOT DISTINCT FROM b AND c NOT BETWEEN 1 AND 5 AND d NOT ILIKE '%x%' AND e NOT IN (1, 2) AND f = ANY(ARRAY[1, 2]) AND g AT TIME ZONE 'UTC' > h")?
+    assert parse_statement(.PostgreSql, s3.to_sql())? == s3
+
+    // Single-match join dispatch covering all join variants
+    let s4: Statement = parse_statement(.PostgreSql, "SELECT * FROM a INNER JOIN b ON a.id = b.id LEFT OUTER JOIN c USING (id) RIGHT JOIN d ON c.id = d.id FULL OUTER JOIN e ON d.id = e.id CROSS JOIN f NATURAL LEFT JOIN g")?
+    assert parse_statement(.PostgreSql, s4.to_sql())? == s4
+}

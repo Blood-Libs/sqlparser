@@ -49,6 +49,7 @@ pub fn Dialect.name(d: Dialect) -> str {
 }
 
 /// Whether `b` begins a delimited (quoted) identifier in this dialect.
+@inline
 pub fn Dialect.is_delimited_identifier_start(d: Dialect, b: u8) -> bool {
     match d {
         .Generic => b == '"' || b == '`',
@@ -71,117 +72,140 @@ pub fn Dialect.identifier_quote_style(d: Dialect) -> u8 {
 }
 
 /// Whether double-quoted tokens (`"..."`) represent string literals rather than identifiers.
+@inline
 pub fn Dialect.supports_double_quoted_string(d: Dialect) -> bool {
     d is .MySql
 }
 
 /// Whether `'...'` string literals interpret backslash escapes (`\'`, `\\`, `\n`, ...).
+@inline
 pub fn Dialect.supports_string_literal_backslash_escape(d: Dialect) -> bool {
     d is .MySql
 }
 
 /// Whether PostgreSQL `E'...'` escape string literals are recognized.
+@inline
 pub fn Dialect.supports_escape_string(d: Dialect) -> bool {
     d is .PostgreSql | .Generic
 }
 
 /// Whether PostgreSQL `$$...$$` / `$tag$...$tag$` dollar-quoted strings are recognized.
+@inline
 pub fn Dialect.supports_dollar_quoted_string(d: Dialect) -> bool {
     d is .PostgreSql | .Generic
 }
 
 /// Whether `/* ... /* ... */ ... */` nested block comments are supported.
+@inline
 pub fn Dialect.supports_nested_comments(d: Dialect) -> bool {
     d is .Ansi | .PostgreSql | .Generic
 }
 
 /// Whether `# ...` starts a single-line comment.
+@inline
 pub fn Dialect.supports_hash_comment(d: Dialect) -> bool {
     d is .MySql
 }
 
 /// Whether numeric literals may contain `_` separators (e.g. `1_000_000`).
+@inline
 pub fn Dialect.supports_numeric_literal_underscores(d: Dialect) -> bool {
     d is .Generic | .PostgreSql | .Sqlite
 }
 
 /// Whether `$1`, `$2` positional placeholders are recognized.
+@inline
 pub fn Dialect.supports_dollar_placeholder(d: Dialect) -> bool {
     d is .Generic | .PostgreSql | .Sqlite
 }
 
 /// Whether `:name` named placeholders are recognized.
+@inline
 pub fn Dialect.supports_colon_placeholder(d: Dialect) -> bool {
     d is .Generic | .Sqlite | .PostgreSql | .Ansi | .MySql
 }
 
 /// Whether `x::TYPE` PostgreSQL-style cast syntax is supported.
+@inline
 pub fn Dialect.supports_double_colon_cast(d: Dialect) -> bool {
     d is .Generic | .PostgreSql
 }
 
 /// Whether `ILIKE` is supported.
+@inline
 pub fn Dialect.supports_ilike(d: Dialect) -> bool {
     d is .Generic | .PostgreSql
 }
 
 /// Whether `LIMIT offset, count` comma syntax is supported.
+@inline
 pub fn Dialect.supports_limit_comma(d: Dialect) -> bool {
     d is .Generic | .MySql | .Sqlite
 }
 
 /// Whether `DIV` integer division infix operator is supported.
+@inline
 pub fn Dialect.supports_mysql_div(d: Dialect) -> bool {
     d is .Generic | .MySql
 }
 
 /// Whether `&&` acts as logical AND (MySQL) rather than array overlap (PostgreSQL).
+@inline
 pub fn Dialect.supports_double_ampersand_and(d: Dialect) -> bool {
     d is .MySql
 }
 
 /// Whether unary `!` acts as logical NOT.
+@inline
 pub fn Dialect.supports_bang_not(d: Dialect) -> bool {
     d is .Generic | .MySql
 }
 
 /// Whether SQLite `GLOB`, `MATCH`, `REGEXP`, `ISNULL`, `NOTNULL` operators are supported.
+@inline
 pub fn Dialect.supports_sqlite_operators(d: Dialect) -> bool {
     d is .Generic | .Sqlite
 }
 
 /// Whether `RETURNING ...` clause is supported on DML statements.
+@inline
 pub fn Dialect.supports_returning(d: Dialect) -> bool {
     d is .Generic | .PostgreSql | .Sqlite
 }
 
 /// Whether `ON CONFLICT ... DO UPDATE / DO NOTHING` is supported.
+@inline
 pub fn Dialect.supports_on_conflict(d: Dialect) -> bool {
     d is .Generic | .PostgreSql | .Sqlite
 }
 
 /// Whether `ON DUPLICATE KEY UPDATE` is supported.
+@inline
 pub fn Dialect.supports_on_duplicate_key_update(d: Dialect) -> bool {
     d is .Generic | .MySql
 }
 
 /// Whether `FILTER (WHERE ...)` aggregate filter clause is supported.
+@inline
 pub fn Dialect.supports_filter_during_aggregation(d: Dialect) -> bool {
     d is .Generic | .Ansi | .PostgreSql | .Sqlite
 }
 
 /// Whether `QUALIFY` clause is supported in `SELECT`.
+@inline
 pub fn Dialect.supports_qualify(d: Dialect) -> bool {
     d is .Generic | .PostgreSql | .Ansi | .Sqlite | .MySql
 }
 
 /// Whether `CREATE TABLE` allows column definitions without an explicit data type (SQLite).
+@inline
 pub fn Dialect.supports_untyped_columns(d: Dialect) -> bool {
     d is .Sqlite | .Generic
 }
 
 /// Numeric Pratt precedence for `prec` under dialect `d`.
 /// Higher value binds tighter.
+@inline
 pub fn Dialect.prec_value(d: Dialect, prec: Precedence) -> u8 {
     match d {
         .PostgreSql => match prec {

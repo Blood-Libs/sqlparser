@@ -3,13 +3,13 @@
 namespace sqlparser
 
 priv fn Parser.parse_assignments(mut p: Parser) -> Vec<Assignment> fails { Error } {
-    let out: Vec<Assignment> = []
+    let out: Vec<Assignment> = Vec.with_capacity<Assignment>(4u64)
     while true {
         let target: ObjectName = p.parse_object_name()?
         p.expect_token(.Eq)?
         let value: Expr = p.parse_expr()?
         out.push(Assignment { target, value })
-        if !p.consume_token(.Comma) {
+        if !p_consume_comma(mut p) {
             break
         }
     }
@@ -240,65 +240,93 @@ priv fn Parser.parse_column_def(mut p: Parser) -> ColumnDef fails { Error } {
         } else {
             .None
         }
-        let opt: ColumnOption = if p_parse_keywords2(mut p, .Not, .Null) {
-            .NotNull
-        } else if p.parse_keyword(.Null) {
-            .Null
-        } else if p.parse_keyword(.Default) {
-            .Default(p.parse_subexpr(p.dialect.prec_value(.Is))?)
-        } else if p_parse_keywords2(mut p, .Primary, .Key) {
-            let _ = p.parse_keyword(.Asc) || p.parse_keyword(.Desc)
-            .Unique { is_primary: true }
-        } else if p.parse_keyword(.Unique) {
-            .Unique { is_primary: false }
-        } else if p.parse_keyword(.References) {
-            let foreign_table: ObjectName = p.parse_object_name()?
-            let referred_columns: Vec<Ident> = if p.peek_token() is .LParen {
-                p.parse_parenthesized_ident_list()?
-            } else {
-                []
-            }
-            let (on_delete, on_update) = p.parse_fk_actions()?
-            .ForeignKey { foreign_table, referred_columns, on_delete, on_update }
-        } else if p.parse_keyword(.Check) {
-            p.expect_token(.LParen)?
-            let expr: Expr = p.parse_expr()?
-            p.expect_token(.RParen)?
-            .Check(expr)
-        } else if p.parse_keyword(.AutoIncrement) {
-            .AutoIncrement
-        } else if p.parse_keyword(.Autoincrement) {
-            .Autoincrement
-        } else if p.parse_keyword(.Generated) {
-            let always: bool = if p.parse_keyword(.Always) {
-                true
-            } else {
-                p.expect_keyword(.By)?
-                p.expect_keyword(.Default)?
-                false
-            }
-            p.expect_keyword(.As)?
-            if p.parse_keyword(.Identity) {
-                .Identity { always }
-            } else {
-                p.expect_token(.LParen)?
+        let kw: Keyword = match p.peek_token() {
+            .Word(w) => w.keyword,
+            _ => .NoKeyword,
+        }
+        let opt: ColumnOption = match kw {
+            .Not => {
+                if p_parse_keywords2(mut p, .Not, .Null) {
+                    .NotNull
+                } else {
+                    if cname is .Some(_) {
+                        fail Error.parser("expected column constraint after CONSTRAINT name", p.peek_span())
+                    }
+                    break
+                }
+            },
+            .Null => { p_advance(mut p); .Null },
+            .Default => {
+                p_advance(mut p)
+                .Default(p.parse_subexpr(p.dialect.prec_value(.Is))?)
+            },
+            .Primary => {
+                if p_parse_keywords2(mut p, .Primary, .Key) {
+                    let _ = p.parse_keyword(.Asc) || p.parse_keyword(.Desc)
+                    .Unique { is_primary: true }
+                } else {
+                    if cname is .Some(_) {
+                        fail Error.parser("expected column constraint after CONSTRAINT name", p.peek_span())
+                    }
+                    break
+                }
+            },
+            .Unique => { p_advance(mut p); .Unique { is_primary: false } },
+            .References => {
+                p_advance(mut p)
+                let foreign_table: ObjectName = p.parse_object_name()?
+                let referred_columns: Vec<Ident> = if p.peek_token() is .LParen {
+                    p.parse_parenthesized_ident_list()?
+                } else {
+                    []
+                }
+                let (on_delete, on_update) = p.parse_fk_actions()?
+                .ForeignKey { foreign_table, referred_columns, on_delete, on_update }
+            },
+            .Check => {
+                p_advance(mut p)
+                p_expect_lparen(mut p)?
                 let expr: Expr = p.parse_expr()?
-                p.expect_token(.RParen)?
-                let stored: bool = if p.parse_keyword(.Stored) {
+                p_expect_rparen(mut p)?
+                .Check(expr)
+            },
+            .AutoIncrement => { p_advance(mut p); .AutoIncrement },
+            .Autoincrement => { p_advance(mut p); .Autoincrement },
+            .Generated => {
+                p_advance(mut p)
+                let always: bool = if p.parse_keyword(.Always) {
                     true
                 } else {
-                    let _ = p.parse_keyword(.Virtual)
+                    p.expect_keyword(.By)?
+                    p.expect_keyword(.Default)?
                     false
                 }
-                .Generated { always, expr, stored }
-            }
-        } else if p.parse_keyword(.Collate) {
-            .Collate(p.parse_object_name()?)
-        } else {
-            if cname is .Some(_) {
-                fail Error.parser("expected column constraint after CONSTRAINT name", p.peek_span())
-            }
-            break
+                p.expect_keyword(.As)?
+                if p.parse_keyword(.Identity) {
+                    .Identity { always }
+                } else {
+                    p_expect_lparen(mut p)?
+                    let expr: Expr = p.parse_expr()?
+                    p_expect_rparen(mut p)?
+                    let stored: bool = if p.parse_keyword(.Stored) {
+                        true
+                    } else {
+                        let _ = p.parse_keyword(.Virtual)
+                        false
+                    }
+                    .Generated { always, expr, stored }
+                }
+            },
+            .Collate => {
+                p_advance(mut p)
+                .Collate(p.parse_object_name()?)
+            },
+            _ => {
+                if cname is .Some(_) {
+                    fail Error.parser("expected column constraint after CONSTRAINT name", p.peek_span())
+                }
+                break
+            },
         }
         options.push(ColumnOptionDef { name: cname, option: opt })
     }
@@ -356,9 +384,9 @@ priv fn Parser.parse_table_constraint(mut p: Parser) -> TableConstraint fails { 
         let (on_delete, on_update) = p.parse_fk_actions()?
         .ForeignKey { name, columns, foreign_table, referred_columns, on_delete, on_update }
     } else if p.parse_keyword(.Check) {
-        p.expect_token(.LParen)?
+        p_expect_lparen(mut p)?
         let expr: Expr = p.parse_expr()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Check { name, expr }
     } else {
         fail Error.parser("expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK", p.peek_span())
@@ -368,25 +396,25 @@ priv fn Parser.parse_table_constraint(mut p: Parser) -> TableConstraint fails { 
 priv fn Parser.parse_create_table(mut p: Parser, temporary: bool) -> CreateTableStmt fails { Error } {
     let if_not_exists: bool = p_parse_keywords3(mut p, .If, .Not, .Exists)
     let name: ObjectName = p.parse_object_name()?
-    let columns: Vec<ColumnDef> = []
+    let columns: Vec<ColumnDef> = Vec.with_capacity<ColumnDef>(8u64)
     let constraints: Vec<TableConstraint> = []
 
-    if p.consume_token(.LParen) {
-        if !p.consume_token(.RParen) {
+    if p_consume_lparen(mut p) {
+        if !p_consume_rparen(mut p) {
             while true {
                 if p.is_table_constraint_start() {
                     constraints.push(p.parse_table_constraint()?)
                 } else {
                     columns.push(p.parse_column_def()?)
                 }
-                if !p.consume_token(.Comma) {
+                if !p_consume_comma(mut p) {
                     break
                 }
                 if p.peek_token() is .RParen {
                     break
                 }
             }
-            p.expect_token(.RParen)?
+            p_expect_rparen(mut p)?
         }
     }
 
@@ -416,9 +444,9 @@ priv fn Parser.parse_create_index(mut p: Parser, unique: bool) -> CreateIndexStm
     } else {
         .None
     }
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let columns: Vec<OrderByExpr> = p_parse_order_by_expr_list(mut p)?
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     let predicate: Option<Expr> = if p.parse_keyword(.Where) {
         .Some(p.parse_expr()?)
     } else {
@@ -450,10 +478,10 @@ priv fn p_parse_alter(mut p: Parser) -> Statement fails { Error } {
     p.expect_keyword(.Table)?
     let if_exists: bool = p_parse_keywords2(mut p, .If, .Exists)
     let name: ObjectName = p.parse_object_name()?
-    let operations: Vec<AlterTableOperation> = []
+    let operations: Vec<AlterTableOperation> = Vec.with_capacity<AlterTableOperation>(1u64)
     while true {
         operations.push(p.parse_alter_table_operation()?)
-        if !p.consume_token(.Comma) {
+        if !p_consume_comma(mut p) {
             break
         }
     }
@@ -514,10 +542,10 @@ priv fn p_parse_drop(mut p: Parser) -> DropStmt fails { Error } {
     }
     let concurrently: bool = p.parse_keyword(.Concurrently)
     let if_exists: bool = p_parse_keywords2(mut p, .If, .Exists)
-    let names: Vec<ObjectName> = []
+    let names: Vec<ObjectName> = Vec.with_capacity<ObjectName>(1u64)
     while true {
         names.push(p.parse_object_name()?)
-        if !p.consume_token(.Comma) {
+        if !p_consume_comma(mut p) {
             break
         }
     }
@@ -549,7 +577,7 @@ priv fn Parser.parse_transaction_modes(mut p: Parser) -> Vec<TransactionMode> fa
         } else {
             break
         }
-        if !p.consume_token(.Comma) {
+        if !p_consume_comma(mut p) {
             break
         }
     }
@@ -629,9 +657,9 @@ priv fn p_parse_explain(mut p: Parser) -> ExplainStmt fails { Error } {
 
     if p_parse_keywords2(mut p, .Query, .Plan) {
         query_plan = true
-    } else if p.consume_token(.LParen) {
+    } else if p_consume_lparen(mut p) {
         // PostgreSQL `EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) ...`
-        while !p.consume_token(.RParen) {
+        while !p_consume_rparen(mut p) {
             if p.parse_keyword(.Analyze) || p.parse_keyword(.Analyse) {
                 analyze = if p.parse_keyword(.False) { false } else { let _ = p.parse_keyword(.True); true }
             } else if p.parse_keyword(.Verbose) {
@@ -642,8 +670,8 @@ priv fn p_parse_explain(mut p: Parser) -> ExplainStmt fails { Error } {
                 let _ = p.parse_identifier()?
                 let _ = p.parse_keyword(.True) || p.parse_keyword(.False)
             }
-            if !p.consume_token(.Comma) {
-                p.expect_token(.RParen)?
+            if !p_consume_comma(mut p) {
+                p_expect_rparen(mut p)?
                 break
             }
         }

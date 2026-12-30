@@ -153,3 +153,81 @@ test "tokenizer error spans accurate line and column" {
     let r5: Result<Vec<TokenWithSpan>, Error> = try { tokenize(.Generic, "SELECT 0x")? }
     assert r5 is .Err(e5) && e5.kind == .Tokenizer && e5.span.start.line == 1u64 && e5.span.start.column == 8u64
 }
+
+test "perf_opt_swar_keyword_lookup_all_lengths_and_negative_cases" {
+    // Verify SWAR length buckets 2..=15 across lowercase, uppercase, and mixed case
+    assert lookup_keyword("as") == .As && lookup_keyword("AS") == .As && lookup_keyword("aS") == .As
+    assert lookup_keyword("by") == .By && lookup_keyword("do") == .Do && lookup_keyword("if") == .If
+    assert lookup_keyword("in") == .In && lookup_keyword("is") == .Is && lookup_keyword("no") == .No
+    assert lookup_keyword("of") == .Of && lookup_keyword("on") == .On && lookup_keyword("or") == .Or
+    assert lookup_keyword("to") == .To && lookup_keyword("at") == .At
+    assert lookup_keyword("and") == .And && lookup_keyword("end") == .End && lookup_keyword("not") == .Not
+    assert lookup_keyword("set") == .Set && lookup_keyword("xor") == .Xor && lookup_keyword("int") == .Int
+    assert lookup_keyword("from") == .From && lookup_keyword("join") == .Join && lookup_keyword("with") == .With
+    assert lookup_keyword("case") == .Case && lookup_keyword("when") == .When && lookup_keyword("then") == .Then
+    assert lookup_keyword("else") == .Else && lookup_keyword("null") == .Null && lookup_keyword("true") == .True
+    assert lookup_keyword("where") == .Where && lookup_keyword("group") == .Group && lookup_keyword("order") == .Order
+    assert lookup_keyword("limit") == .Limit && lookup_keyword("union") == .Union && lookup_keyword("table") == .Table
+    assert lookup_keyword("select") == .Select && lookup_keyword("SeLeCt") == .Select
+    assert lookup_keyword("insert") == .Insert && lookup_keyword("update") == .Update && lookup_keyword("delete") == .Delete
+    assert lookup_keyword("create") == .Create && lookup_keyword("having") == .Having && lookup_keyword("values") == .Values
+    assert lookup_keyword("between") == .Between && lookup_keyword("default") == .Default && lookup_keyword("primary") == .Primary
+    assert lookup_keyword("foreign") == .Foreign && lookup_keyword("varchar") == .Varchar && lookup_keyword("numeric") == .Numeric
+    assert lookup_keyword("distinct") == .Distinct && lookup_keyword("conflict") == .Conflict && lookup_keyword("smallint") == .Smallint
+    assert lookup_keyword("returning") == .Returning && lookup_keyword("intersect") == .Intersect && lookup_keyword("partition") == .Partition
+    assert lookup_keyword("bigserial") == .Bigserial && lookup_keyword("preceding") == .Preceding && lookup_keyword("following") == .Following
+    assert lookup_keyword("recursive") == .Recursive && lookup_keyword("timestamp") == .Timestamp && lookup_keyword("unbounded") == .Unbounded
+    assert lookup_keyword("character") == .Character && lookup_keyword("generated") == .Generated && lookup_keyword("savepoint") == .Savepoint
+    assert lookup_keyword("constraint") == .Constraint && lookup_keyword("references") == .References && lookup_keyword("repeatable") == .Repeatable
+    assert lookup_keyword("millisecond") == .Millisecond && lookup_keyword("microsecond") == .Microsecond
+    assert lookup_keyword("transaction") == .Transaction && lookup_keyword("uncommitted") == .Uncommitted
+    assert lookup_keyword("concurrently") == .Concurrently && lookup_keyword("materialized") == .Materialized
+    assert lookup_keyword("serializable") == .Serializable
+    assert lookup_keyword("autoincrement") == .Autoincrement && lookup_keyword("AutoIncrement") == .Autoincrement
+    assert lookup_keyword("timezone_hour") == .TimezoneHour && lookup_keyword("TIMEZONE_HOUR") == .TimezoneHour
+    assert lookup_keyword("auto_increment") == .AutoIncrement && lookup_keyword("Auto_Increment") == .AutoIncrement
+    assert lookup_keyword("timezone_minute") == .TimezoneMinute && lookup_keyword("TimeZone_Minute") == .TimezoneMinute
+
+    // Negative / near-miss checks: bit-0x20 collisions must NEVER match keywords
+    assert lookup_keyword("") == .NoKeyword
+    assert lookup_keyword("a") == .NoKeyword
+    assert lookup_keyword("selects") == .NoKeyword
+    assert lookup_keyword("from1") == .NoKeyword
+    assert lookup_keyword("order_id") == .NoKeyword
+    assert lookup_keyword("as_1") == .NoKeyword
+    assert lookup_keyword("12") == .NoKeyword
+    // `0x7F & 0xDF == '_'`: underscore keywords MUST reject 0x7F via exact case-insensitive check
+    let del_auto: std.bytes.Bytes = std.bytes.Bytes.new()
+    del_auto.push_str("AUTO")
+    del_auto.push_byte(0x7Fu8)
+    del_auto.push_str("INCREMENT")
+    assert lookup_keyword_bytes(del_auto.view_of()) == .NoKeyword
+    // Non-ASCII bytes with high bit set must never match ASCII keywords
+    let utf8_as: [u8; 2] = [0xC1u8, 0xD3u8]
+    assert lookup_keyword_bytes(utf8_as) == .NoKeyword
+}
+
+test "perf_opt_simd_tokenizer_multiline_utf8_spans_and_fast_paths" {
+    // Multiline UTF-8 inside single-quoted string, delimited ident, dollar-quote, and nested block comment
+    let sql: str = "SELECT 'olá\nmundo', \"col_é\", $$$$line1\nline2$$$$ /* outer /* nested\ncomment */ end */\n-- tail comment\n, 1_000_000, 0x1_A, 'it''s'"
+    let toks: Vec<TokenWithSpan> = tokenize(.PostgreSql, sql)?
+    // Verify exact tokens
+    assert toks[1].token == .SingleQuotedString("olá\nmundo")
+    assert toks[1].span.start.line == 1u64 && toks[1].span.start.column == 8u64
+    assert toks[1].span.end.line == 2u64 && toks[1].span.end.column == 7u64
+    assert toks[3].token == .Word(Word.quoted("col_é", '"'))
+    assert toks[3].span.start.line == 2u64 && toks[3].span.start.column == 9u64
+    assert toks[3].span.end.line == 2u64 && toks[3].span.end.column == 16u64
+    assert toks[5].token == .DollarQuotedString { value: "line1\nline2", tag: .None }
+    assert toks[5].span.start.line == 2u64 && toks[5].span.end.line == 3u64
+    // After nested block comment (lines 3..4) and line comment (line 5), comma is on line 6 col 1
+    assert toks[6].token == .Comma && toks[6].span.start.line == 6u64 && toks[6].span.start.column == 1u64
+    assert toks[7].token == .Number { value: "1000000", is_long: false }
+    assert toks[9].token == .Number { value: "0x1A", is_long: false }
+    assert toks[11].token == .SingleQuotedString("it's")
+
+    // Named dollar-quote with UTF-8 tag and content
+    let dq: Vec<TokenWithSpan> = tokenize(.PostgreSql, "SELECT $$tag$$a$$b$$tag$$ + 1")?
+    assert dq[1].token == .DollarQuotedString { value: "a$$b", tag: .Some("tag") }
+    assert dq[2].token == .Plus
+}

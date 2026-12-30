@@ -22,98 +22,27 @@ pub fn Parser.parse_subexpr(mut p: Parser, precedence: u8) -> Expr fails { Error
 }
 
 priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
-    let span: Span = p.peek_span()
     match p.peek_token() {
-        .Number { value, is_long } => {
-            let v: str = value.clone()
-            let lg: bool = is_long
-            let _ = p.next_token()
-            .Value(.Number { value: v, is_long: lg })
-        },
-        .SingleQuotedString(s) => {
-            let v: str = s.clone()
-            let _ = p.next_token()
-            .Value(.SingleQuotedString(v))
-        },
-        .EscapedStringLiteral(s) => {
-            let v: str = s.clone()
-            let _ = p.next_token()
-            .Value(.EscapedStringLiteral(v))
-        },
-        .DollarQuotedString { value, tag } => {
-            let v: str = value.clone()
-            let tg: Option<str> = tag.clone()
-            let _ = p.next_token()
-            .Value(.DollarQuotedString { value: v, tag: tg })
-        },
-        .DoubleQuotedString(s) => {
-            let v: str = s.clone()
-            let _ = p.next_token()
-            .Value(.DoubleQuotedString(v))
-        },
-        .HexStringLiteral(s) => {
-            let v: str = s.clone()
-            let _ = p.next_token()
-            .Value(.HexStringLiteral(v))
-        },
-        .NationalStringLiteral(s) => {
-            let v: str = s.clone()
-            let _ = p.next_token()
-            .Value(.NationalStringLiteral(v))
-        },
-        .Placeholder(ph) => {
-            let v: str = ph.clone()
-            let _ = p.next_token()
-            .Value(.Placeholder(v))
-        },
-        .Plus => {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
-            .UnaryOp { op: .Plus, expr: Box.new(move rhs) }
-        },
-        .Minus => {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
-            .UnaryOp { op: .Minus, expr: Box.new(move rhs) }
-        },
-        .Tilde => {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
-            .UnaryOp { op: .BitwiseNot, expr: Box.new(move rhs) }
-        },
-        .ExclamationMark => {
-            if !p.dialect.supports_bang_not() {
-                fail Error.parser("unary `!` operator is not supported in this dialect", span)
-            }
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
-            .UnaryOp { op: .BangNot, expr: Box.new(move rhs) }
-        },
-        .AtSign => {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
-            .UnaryOp { op: .PGAbs, expr: Box.new(move rhs) }
-        },
-        .LParen => p.parse_parenthesized_expr()?,
         .Word(w) => {
             let kw: Keyword = w.keyword
             let quoted: bool = w.quote_style is .Some(_)
             if !quoted {
                 match kw {
+                    .NoKeyword => p.parse_ident_or_function()?,
                     .True => {
-                        let _ = p.next_token()
+                        p_advance(mut p)
                         .Value(.Boolean(true))
                     },
                     .False => {
-                        let _ = p.next_token()
+                        p_advance(mut p)
                         .Value(.Boolean(false))
                     },
                     .Null => {
-                        let _ = p.next_token()
+                        p_advance(mut p)
                         .Value(.Null)
                     },
                     .Not => {
-                        let _ = p.next_token()
+                        p_advance(mut p)
                         if p.parse_keyword(.Exists) {
                             p.parse_exists_expr(true)?
                         } else {
@@ -122,16 +51,16 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                         }
                     },
                     .Exists => {
-                        let _ = p.next_token()
+                        p_advance(mut p)
                         p.parse_exists_expr(false)?
                     },
                     .Case => {
-                        let _ = p.next_token()
+                        p_advance(mut p)
                         p.parse_case_expr()?
                     },
                     .Cast => {
                         if p.peek_nth_token(1u64) is .LParen {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_cast_expr()?
                         } else {
                             p.parse_ident_or_function()?
@@ -139,7 +68,7 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                     },
                     .Extract => {
                         if p.peek_nth_token(1u64) is .LParen {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_extract_expr()?
                         } else {
                             p.parse_ident_or_function()?
@@ -152,7 +81,7 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                             _ => false,
                         }
                         if next_is_val {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_interval_expr()?
                         } else {
                             p.parse_ident_or_function()?
@@ -160,7 +89,7 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                     },
                     .Trim => {
                         if p.peek_nth_token(1u64) is .LParen {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_trim_expr()?
                         } else {
                             p.parse_ident_or_function()?
@@ -168,7 +97,7 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                     },
                     .Substring => {
                         if p.peek_nth_token(1u64) is .LParen {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_substring_expr()?
                         } else {
                             p.parse_ident_or_function()?
@@ -176,7 +105,7 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                     },
                     .Position => {
                         if p.peek_nth_token(1u64) is .LParen {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_position_expr()?
                         } else {
                             p.parse_ident_or_function()?
@@ -184,13 +113,13 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                     },
                     .Array => {
                         if p.peek_nth_token(1u64) is .LBracket {
-                            let _ = p.next_token()
+                            p_advance(mut p)
                             p.parse_array_literal()?
                         } else if p.peek_nth_token(1u64) is .LParen {
-                            let _ = p.next_token()
-                            p.expect_token(.LParen)?
+                            p_advance(mut p)
+                            p_expect_lparen(mut p)?
                             let q: Query = p.parse_query()?
-                            p.expect_token(.RParen)?
+                            p_expect_rparen(mut p)?
                             .ArraySubquery(Box.new(move q))
                         } else {
                             p.parse_ident_or_function()?
@@ -199,12 +128,12 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                     .Date | .Time | .Timestamp => {
                         if p.peek_nth_token(1u64) is .SingleQuotedString(_) {
                             let dt: DataType = p.parse_data_type()?
-                            let tw: TokenWithSpan = p.next_token()
-                            if tw.token is .SingleQuotedString(sv) {
-                                .TypedString { data_type: dt, value: sv }
-                            } else {
-                                fail Error.parser("expected string literal after type keyword", tw.span)
+                            let sv: str = match p.peek_token() {
+                                .SingleQuotedString(s) => s.clone(),
+                                _ => fail Error.parser("expected string literal after type keyword", p.peek_span()),
                             }
+                            p_advance(mut p)
+                            .TypedString { data_type: dt, value: sv }
                         } else {
                             p.parse_ident_or_function()?
                         }
@@ -215,38 +144,110 @@ priv fn Parser.parse_prefix(mut p: Parser) -> Expr fails { Error } {
                 p.parse_ident_or_function()?
             }
         },
-        _ => fail Error.parser("expected expression", span),
+        .Number { value, is_long } => {
+            let v: str = value.clone()
+            let lg: bool = is_long
+            p_advance(mut p)
+            .Value(.Number { value: v, is_long: lg })
+        },
+        .SingleQuotedString(s) => {
+            let v: str = s.clone()
+            p_advance(mut p)
+            .Value(.SingleQuotedString(v))
+        },
+        .Placeholder(ph) => {
+            let v: str = ph.clone()
+            p_advance(mut p)
+            .Value(.Placeholder(v))
+        },
+        .LParen => p.parse_parenthesized_expr()?,
+        .Minus => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
+            .UnaryOp { op: .Minus, expr: Box.new(move rhs) }
+        },
+        .Plus => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
+            .UnaryOp { op: .Plus, expr: Box.new(move rhs) }
+        },
+        .EscapedStringLiteral(s) => {
+            let v: str = s.clone()
+            p_advance(mut p)
+            .Value(.EscapedStringLiteral(v))
+        },
+        .DollarQuotedString { value, tag } => {
+            let v: str = value.clone()
+            let tg: Option<str> = tag.clone()
+            p_advance(mut p)
+            .Value(.DollarQuotedString { value: v, tag: tg })
+        },
+        .DoubleQuotedString(s) => {
+            let v: str = s.clone()
+            p_advance(mut p)
+            .Value(.DoubleQuotedString(v))
+        },
+        .HexStringLiteral(s) => {
+            let v: str = s.clone()
+            p_advance(mut p)
+            .Value(.HexStringLiteral(v))
+        },
+        .NationalStringLiteral(s) => {
+            let v: str = s.clone()
+            p_advance(mut p)
+            .Value(.NationalStringLiteral(v))
+        },
+        .Tilde => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
+            .UnaryOp { op: .BitwiseNot, expr: Box.new(move rhs) }
+        },
+        .ExclamationMark => {
+            if !p.dialect.supports_bang_not() {
+                fail Error.parser("unary `!` operator is not supported in this dialect", p.peek_span())
+            }
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
+            .UnaryOp { op: .BangNot, expr: Box.new(move rhs) }
+        },
+        .AtSign => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(p.dialect.prec_value(.UnaryPlusMinus))?
+            .UnaryOp { op: .PGAbs, expr: Box.new(move rhs) }
+        },
+        _ => fail Error.parser("expected expression", p.peek_span()),
     }
 }
 
 priv fn Parser.parse_parenthesized_expr(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     if p.peek_keyword(.Select) || p.peek_keyword(.With) || p.peek_keyword(.Values) {
         let q: Query = p.parse_query()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         return .Subquery(Box.new(move q))
     }
     let first: Expr = p.parse_expr()?
-    if p.consume_token(.Comma) {
-        let elems: Vec<Expr> = [move first]
+    if p_consume_comma(mut p) {
+        let elems: Vec<Expr> = Vec.with_capacity<Expr>(4u64)
+        elems.push(move first)
         while true {
             elems.push(p.parse_expr()?)
-            if !p.consume_token(.Comma) {
+            if !p_consume_comma(mut p) {
                 break
             }
         }
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Tuple(elems)
     } else {
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Nested(Box.new(move first))
     }
 }
 
 priv fn Parser.parse_exists_expr(mut p: Parser, negated: bool) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let q: Query = p.parse_query()?
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     .Exists { subquery: Box.new(move q), negated }
 }
 
@@ -256,8 +257,8 @@ priv fn Parser.parse_case_expr(mut p: Parser) -> Expr fails { Error } {
     } else {
         .None
     }
-    let conditions: Vec<Expr> = []
-    let results: Vec<Expr> = []
+    let conditions: Vec<Expr> = Vec.with_capacity<Expr>(2u64)
+    let results: Vec<Expr> = Vec.with_capacity<Expr>(2u64)
     while p.parse_keyword(.When) {
         conditions.push(p.parse_expr()?)
         p.expect_keyword(.Then)?
@@ -276,20 +277,20 @@ priv fn Parser.parse_case_expr(mut p: Parser) -> Expr fails { Error } {
 }
 
 priv fn Parser.parse_cast_expr(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let expr: Expr = p.parse_expr()?
     p.expect_keyword(.As)?
     let dt: DataType = p.parse_data_type()?
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     .Cast { expr: Box.new(move expr), data_type: dt, pg_style: false }
 }
 
 priv fn Parser.parse_extract_expr(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let field: DateTimeField = p_parse_datetime_field(mut p)?
     p.expect_keyword(.From)?
     let expr: Expr = p.parse_expr()?
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     .Extract { field, expr: Box.new(move expr) }
 }
 
@@ -309,7 +310,7 @@ priv fn Parser.parse_interval_expr(mut p: Parser) -> Expr fails { Error } {
 }
 
 priv fn Parser.parse_trim_expr(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let trim_where: Option<TrimWhereField> = if p.parse_keyword(.Both) {
         .Some(.Both)
     } else if p.parse_keyword(.Leading) {
@@ -321,59 +322,59 @@ priv fn Parser.parse_trim_expr(mut p: Parser) -> Expr fails { Error } {
     }
     if p.parse_keyword(.From) {
         let expr: Expr = p.parse_expr()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         return .Trim { expr: Box.new(move expr), trim_where, trim_what: .None }
     }
     let first: Expr = p.parse_expr()?
     if p.parse_keyword(.From) {
         let expr: Expr = p.parse_expr()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Trim { expr: Box.new(move expr), trim_where, trim_what: .Some(Box.new(move first)) }
-    } else if p.consume_token(.Comma) {
+    } else if p_consume_comma(mut p) {
         let what: Expr = p.parse_expr()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Trim { expr: Box.new(move first), trim_where, trim_what: .Some(Box.new(move what)) }
     } else {
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Trim { expr: Box.new(move first), trim_where, trim_what: .None }
     }
 }
 
 priv fn Parser.parse_substring_expr(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let expr: Expr = p.parse_expr()?
-    let substring_from: Option<Box<Expr>> = if p.parse_keyword(.From) || p.consume_token(.Comma) {
+    let substring_from: Option<Box<Expr>> = if p.parse_keyword(.From) || p_consume_comma(mut p) {
         .Some(Box.new(p.parse_expr()?))
     } else {
         .None
     }
-    let substring_for: Option<Box<Expr>> = if p.parse_keyword(.For) || p.consume_token(.Comma) {
+    let substring_for: Option<Box<Expr>> = if p.parse_keyword(.For) || p_consume_comma(mut p) {
         .Some(Box.new(p.parse_expr()?))
     } else {
         .None
     }
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     .Substring { expr: Box.new(move expr), substring_from, substring_for }
 }
 
 priv fn Parser.parse_position_expr(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let expr: Expr = p.parse_subexpr(p.dialect.prec_value(.Between))?
     p.expect_keyword(.In)?
     let in_expr: Expr = p.parse_expr()?
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     .Position { expr: Box.new(move expr), in_expr: Box.new(move in_expr) }
 }
 
 priv fn Parser.parse_array_literal(mut p: Parser) -> Expr fails { Error } {
     p.expect_token(.LBracket)?
-    let elems: Vec<Expr> = []
     if p.consume_token(.RBracket) {
-        return .Array(elems)
+        return .Array([])
     }
+    let elems: Vec<Expr> = Vec.with_capacity<Expr>(4u64)
     while true {
         elems.push(p.parse_expr()?)
-        if !p.consume_token(.Comma) {
+        if !p_consume_comma(mut p) {
             break
         }
     }
@@ -386,51 +387,54 @@ priv fn Parser.parse_ident_or_function(mut p: Parser) -> Expr fails { Error } {
     if p.peek_token() is .LParen {
         return p.parse_function_call(ObjectName { parts: [move first] })?
     }
-    if p.peek_token() is .Period {
-        let parts: Vec<Ident> = [move first]
-        while p.consume_token(.Period) {
-            if p.peek_token() is .Mul {
-                // Handled by caller in SELECT projection / function args; put back `.`
-                p.prev_token()
+    if p.peek_token() is .Period && !(p.peek_nth_token(1u64) is .Mul) {
+        let parts: Vec<Ident> = Vec.with_capacity<Ident>(2u64)
+        parts.push(move first)
+        while p.peek_token() is .Period {
+            if p.peek_nth_token(1u64) is .Mul {
+                // Handled by caller in SELECT projection / function args
                 break
             }
+            p_advance(mut p)
             parts.push(p.parse_identifier()?)
         }
         if p.peek_token() is .LParen {
             return p.parse_function_call(ObjectName { parts })?
-        }
-        if parts.len() == 1u64 {
-            return .Identifier(parts[0].clone())
         }
         return .CompoundIdentifier(parts)
     }
     .Identifier(first)
 }
 
+/// Zero-allocation lookahead to check if the current tokens form `a.b.*` (qualified wildcard).
+priv fn Parser.is_qualified_wildcard_ahead(p: Parser) -> u64 {
+    let k: u64 = 0u64
+    let count: u64 = 0u64
+    while p.peek_nth_token(k) is .Word(_) && p.peek_nth_token(k + 1u64) is .Period {
+        count += 1u64
+        if p.peek_nth_token(k + 2u64) is .Mul {
+            return count
+        }
+        k += 2u64
+    }
+    0u64
+}
+
 priv fn Parser.parse_function_arg_expr(mut p: Parser) -> FunctionArgExpr fails { Error } {
-    if p.consume_token(.Mul) {
+    if p.peek_token() is .Mul {
+        p_advance(mut p)
         return .Wildcard
     }
-    // Check for `tbl.*` or `schema.tbl.*`
-    let saved: u64 = p.pos
-    if p.peek_token() is .Word(_) {
-        let parts: Vec<Ident> = [p.parse_identifier()?]
-        let is_qwc: bool = false
-        while p.consume_token(.Period) {
-            if p.consume_token(.Mul) {
-                is_qwc = true
-                break
-            }
-            if p.peek_token() is .Word(_) {
-                parts.push(p.parse_identifier()?)
-            } else {
-                break
-            }
+    // Check for `tbl.*` or `schema.tbl.*` with zero-alloc lookahead (no speculative Vec/Ident clones!)
+    let qwc_parts: u64 = p.is_qualified_wildcard_ahead()
+    if qwc_parts > 0u64 {
+        let parts: Vec<Ident> = Vec.with_capacity<Ident>(qwc_parts)
+        for _ in 0u64..qwc_parts {
+            parts.push(p.parse_identifier()?)
+            p_advance(mut p) // `.`
         }
-        if is_qwc {
-            return .QualifiedWildcard(ObjectName { parts })
-        }
-        p.pos = saved
+        p_advance(mut p) // `*`
+        return .QualifiedWildcard(ObjectName { parts })
     }
     .Expr(p.parse_expr()?)
 }
@@ -438,7 +442,7 @@ priv fn Parser.parse_function_arg_expr(mut p: Parser) -> FunctionArgExpr fails {
 priv fn Parser.parse_function_arg(mut p: Parser) -> FunctionArg fails { Error } {
     if p.peek_token() is .Word(_) && p.peek_nth_token(1u64) is .RArrow {
         let name: Ident = p.parse_identifier()?
-        let _ = p.next_token() // consume `=>`
+        p_advance(mut p) // consume `=>`
         let arg: FunctionArgExpr = p.parse_function_arg_expr()?
         return .Named { name, arg }
     }
@@ -446,20 +450,21 @@ priv fn Parser.parse_function_arg(mut p: Parser) -> FunctionArg fails { Error } 
 }
 
 priv fn Parser.parse_function_call(mut p: Parser, move name: ObjectName) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let distinct: bool = false
     let args: Vec<FunctionArg> = []
     let order_by: Vec<OrderByExpr> = []
-    if !p.consume_token(.RParen) {
+    if !p_consume_rparen(mut p) {
         if p.parse_keyword(.Distinct) {
             distinct = true
         } else {
             let _ = p.parse_keyword(.All)
         }
         if !p.peek_keyword(.Order) && !(p.peek_token() is .RParen) {
+            args = Vec.with_capacity<FunctionArg>(2u64)
             while true {
                 args.push(p.parse_function_arg()?)
-                if !p.consume_token(.Comma) {
+                if !p_consume_comma(mut p) {
                     break
                 }
             }
@@ -467,15 +472,15 @@ priv fn Parser.parse_function_call(mut p: Parser, move name: ObjectName) -> Expr
         if p_parse_keywords2(mut p, .Order, .By) {
             order_by = p_parse_order_by_expr_list(mut p)?
         }
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
     }
 
     // Optional `FILTER (WHERE expr)`
     let filter: Option<Box<Expr>> = if p.dialect.supports_filter_during_aggregation() && p.parse_keyword(.Filter) {
-        p.expect_token(.LParen)?
+        p_expect_lparen(mut p)?
         p.expect_keyword(.Where)?
         let flt: Expr = p.parse_expr()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         .Some(Box.new(move flt))
     } else {
         .None
@@ -503,15 +508,13 @@ priv fn Parser.get_next_precedence(p: Parser) -> u8 {
                 return 0u8
             }
             match w.keyword {
-                .Or => d.prec_value(.Or),
-                .Xor => d.prec_value(.Xor),
+                .NoKeyword => 0u8,
                 .And => d.prec_value(.And),
+                .Or => d.prec_value(.Or),
                 .Is => d.prec_value(.Is),
-                .Isnull | .Notnull => if d.supports_sqlite_operators() { d.prec_value(.Is) } else { 0u8 },
                 .In | .Between => d.prec_value(.Between),
                 .Like | .Similar => d.prec_value(.Like),
                 .Ilike => if d.supports_ilike() { d.prec_value(.Like) } else { 0u8 },
-                .Glob | .Match | .Regexp => if d.supports_sqlite_operators() { d.prec_value(.Like) } else { 0u8 },
                 .Not => {
                     if p.peek_nth_token(1u64) is .Word(w2) && (w2.quote_style is .None) {
                         match w2.keyword {
@@ -525,6 +528,9 @@ priv fn Parser.get_next_precedence(p: Parser) -> u8 {
                         0u8
                     }
                 },
+                .Xor => d.prec_value(.Xor),
+                .Isnull | .Notnull => if d.supports_sqlite_operators() { d.prec_value(.Is) } else { 0u8 },
+                .Glob | .Match | .Regexp => if d.supports_sqlite_operators() { d.prec_value(.Like) } else { 0u8 },
                 .Div => if d.supports_mysql_div() { d.prec_value(.MulDivMod) } else { 0u8 },
                 .Collate => d.prec_value(.Collate),
                 .At => if p.peek_nth_keyword(1u64, .Time) && p.peek_nth_keyword(2u64, .Zone) { d.prec_value(.AtTimeZone) } else { 0u8 },
@@ -535,11 +541,11 @@ priv fn Parser.get_next_precedence(p: Parser) -> u8 {
         .Lt | .LtEq | .Gt | .GtEq => d.prec_value(.Comparison),
         .Plus | .Minus => d.prec_value(.PlusMinus),
         .Mul | .Div | .Mod => d.prec_value(.MulDivMod),
+        .DoubleColon => if d.supports_double_colon_cast() { d.prec_value(.DoubleColon) } else { 0u8 },
         .StringConcat | .Pipe => d.prec_value(.Pipe),
         .Caret => d.prec_value(.Caret),
         .Ampersand | .ShiftLeft | .ShiftRight => d.prec_value(.Ampersand),
         .DoubleAmpersand => if d.supports_double_ampersand_and() { d.prec_value(.And) } else { d.prec_value(.PgOther) },
-        .DoubleColon => if d.supports_double_colon_cast() { d.prec_value(.DoubleColon) } else { 0u8 },
         .LBracket => d.prec_value(.Bracket),
         .Arrow | .LongArrow | .HashArrow | .HashLongArrow | .AtArrow | .ArrowAt | .HashMinus
         | .AtQuestion | .AtAt | .QuestionAnd | .QuestionPipe | .Tilde | .TildeStar
@@ -556,183 +562,174 @@ priv fn Parser.get_next_precedence(p: Parser) -> u8 {
     }
 }
 
+@inline
 priv fn is_comparison_op(op: BinaryOperator) -> bool {
     op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq
 }
 
 priv fn Parser.parse_infix(mut p: Parser, move expr: Expr, precedence: u8) -> Expr fails { Error } {
-    // PostgreSQL `x::TYPE` cast
-    if p.consume_token(.DoubleColon) {
-        let dt: DataType = p.parse_data_type()?
-        return .Cast { expr: Box.new(move expr), data_type: dt, pg_style: true }
-    }
-
-    // Array subscript `arr[idx]`
-    if p.consume_token(.LBracket) {
-        let index: Expr = p.parse_expr()?
-        p.expect_token(.RBracket)?
-        return .Subscript { expr: Box.new(move expr), index: Box.new(move index) }
-    }
-
-    // `COLLATE name`
-    if p.parse_keyword(.Collate) {
-        let coll: ObjectName = p.parse_object_name()?
-        return .Collate { expr: Box.new(move expr), collation: coll }
-    }
-
-    // `AT TIME ZONE tz`
-    if p_parse_keywords3(mut p, .At, .Time, .Zone) {
-        let tz: Expr = p.parse_subexpr(precedence)?
-        return .AtTimeZone { timestamp: Box.new(move expr), time_zone: Box.new(move tz) }
-    }
-
-    // SQLite `ISNULL` / `NOTNULL`
-    if p.parse_keyword(.Isnull) {
-        return .IsNull(Box.new(move expr))
-    }
-    if p.parse_keyword(.Notnull) {
-        return .IsNotNull(Box.new(move expr))
-    }
-
-    // `IS [NOT] NULL / TRUE / FALSE / UNKNOWN / DISTINCT FROM`
-    if p.parse_keyword(.Is) {
-        let negated: bool = p.parse_keyword(.Not)
-        if p.parse_keyword(.Null) {
-            return if negated { .IsNotNull(Box.new(move expr)) } else { .IsNull(Box.new(move expr)) }
-        }
-        if p.parse_keyword(.True) {
-            return if negated { .IsNotTrue(Box.new(move expr)) } else { .IsTrue(Box.new(move expr)) }
-        }
-        if p.parse_keyword(.False) {
-            return if negated { .IsNotFalse(Box.new(move expr)) } else { .IsFalse(Box.new(move expr)) }
-        }
-        if p.parse_keyword(.Unknown) {
-            return if negated { .IsNotUnknown(Box.new(move expr)) } else { .IsUnknown(Box.new(move expr)) }
-        }
-        if p_parse_keywords2(mut p, .Distinct, .From) {
-            let rhs: Expr = p.parse_subexpr(precedence)?
-            return if negated {
-                .IsNotDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
-            } else {
-                .IsDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
-            }
-        }
-        // SQLite `a IS b` / `a IS NOT b`
-        if p.dialect.supports_sqlite_operators() {
-            let rhs: Expr = p.parse_subexpr(precedence)?
-            return if negated {
-                .IsDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
-            } else {
-                .IsNotDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
-            }
-        }
-        fail Error.parser("expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT FROM after IS", p.peek_span())
-    }
-
-    // `[NOT] IN / BETWEEN / LIKE / ILIKE / SIMILAR TO / GLOB / MATCH / REGEXP`
-    let saved_not: u64 = p.pos
-    let negated: bool = p.parse_keyword(.Not)
-    if p.parse_keyword(.In) {
-        return p.parse_in_expr(move expr, negated)?
-    }
-    if p.parse_keyword(.Between) {
-        return p.parse_between_expr(move expr, negated)?
-    }
-    if p.parse_keyword(.Like) {
-        return p.parse_like_expr(move expr, negated, 0u8, precedence)?
-    }
-    if p.parse_keyword(.Ilike) {
-        return p.parse_like_expr(move expr, negated, 1u8, precedence)?
-    }
-    if p_parse_keywords2(mut p, .Similar, .To) {
-        return p.parse_like_expr(move expr, negated, 2u8, precedence)?
-    }
-    if p.parse_keyword(.Glob) {
-        let rhs: Expr = p.parse_subexpr(precedence)?
-        let op: BinaryOperator = if negated { .NotGlob } else { .Glob }
-        return .BinaryOp { left: Box.new(move expr), op, right: Box.new(move rhs) }
-    }
-    if p.parse_keyword(.Match) {
-        let rhs: Expr = p.parse_subexpr(precedence)?
-        let op: BinaryOperator = if negated { .NotMatch } else { .Match }
-        return .BinaryOp { left: Box.new(move expr), op, right: Box.new(move rhs) }
-    }
-    if p.parse_keyword(.Regexp) {
-        let rhs: Expr = p.parse_subexpr(precedence)?
-        let op: BinaryOperator = if negated { .NotRegexp } else { .Regexp }
-        return .BinaryOp { left: Box.new(move expr), op, right: Box.new(move rhs) }
-    }
-    if negated {
-        p.pos = saved_not
-    }
-
-    // Regular binary operator
-    let tw: TokenWithSpan = p.next_token()
-    let op: BinaryOperator = match tw.token {
-        .Plus => .Plus,
-        .Minus => .Minus,
-        .Mul => .Multiply,
-        .Div => .Divide,
-        .Mod => .Modulo,
-        .StringConcat => .StringConcat,
-        .Eq => .Eq,
-        .Neq => .NotEq,
-        .Lt => .Lt,
-        .LtEq => .LtEq,
-        .Gt => .Gt,
-        .GtEq => .GtEq,
-        .Spaceship => .Spaceship,
-        .Pipe => .BitwiseOr,
-        .Ampersand => .BitwiseAnd,
-        .Caret => .BitwiseXor,
-        .ShiftLeft => .ShiftLeft,
-        .ShiftRight => .ShiftRight,
-        .DoubleAmpersand => if p.dialect.supports_double_ampersand_and() { .And } else { .PGOverlap },
-        .Arrow => .Arrow,
-        .LongArrow => .LongArrow,
-        .HashArrow => .HashArrow,
-        .HashLongArrow => .HashLongArrow,
-        .AtArrow => .AtArrow,
-        .ArrowAt => .ArrowAt,
-        .HashMinus => .HashMinus,
-        .AtQuestion => .AtQuestion,
-        .AtAt => .AtAt,
-        .QuestionAnd => .QuestionAnd,
-        .QuestionPipe => .QuestionPipe,
+    // Single dispatch on lookahead token — avoids 16 sequential keyword checks on every operator
+    let op_opt: Option<BinaryOperator> = match p.peek_token() {
+        .Eq => { p_advance(mut p); .Some(.Eq) },
+        .Neq => { p_advance(mut p); .Some(.NotEq) },
+        .Lt => { p_advance(mut p); .Some(.Lt) },
+        .LtEq => { p_advance(mut p); .Some(.LtEq) },
+        .Gt => { p_advance(mut p); .Some(.Gt) },
+        .GtEq => { p_advance(mut p); .Some(.GtEq) },
+        .Plus => { p_advance(mut p); .Some(.Plus) },
+        .Minus => { p_advance(mut p); .Some(.Minus) },
+        .Mul => { p_advance(mut p); .Some(.Multiply) },
+        .Div => { p_advance(mut p); .Some(.Divide) },
+        .Mod => { p_advance(mut p); .Some(.Modulo) },
+        .DoubleColon => {
+            p_advance(mut p)
+            let dt: DataType = p.parse_data_type()?
+            return .Cast { expr: Box.new(move expr), data_type: dt, pg_style: true }
+        },
+        .LBracket => {
+            p_advance(mut p)
+            let index: Expr = p.parse_expr()?
+            p.expect_token(.RBracket)?
+            return .Subscript { expr: Box.new(move expr), index: Box.new(move index) }
+        },
+        .StringConcat => { p_advance(mut p); .Some(.StringConcat) },
+        .Spaceship => { p_advance(mut p); .Some(.Spaceship) },
+        .Pipe => { p_advance(mut p); .Some(.BitwiseOr) },
+        .Ampersand => { p_advance(mut p); .Some(.BitwiseAnd) },
+        .Caret => { p_advance(mut p); .Some(.BitwiseXor) },
+        .ShiftLeft => { p_advance(mut p); .Some(.ShiftLeft) },
+        .ShiftRight => { p_advance(mut p); .Some(.ShiftRight) },
+        .DoubleAmpersand => {
+            p_advance(mut p)
+            .Some(if p.dialect.supports_double_ampersand_and() { .And } else { .PGOverlap })
+        },
+        .Arrow => { p_advance(mut p); .Some(.Arrow) },
+        .LongArrow => { p_advance(mut p); .Some(.LongArrow) },
+        .HashArrow => { p_advance(mut p); .Some(.HashArrow) },
+        .HashLongArrow => { p_advance(mut p); .Some(.HashLongArrow) },
+        .AtArrow => { p_advance(mut p); .Some(.AtArrow) },
+        .ArrowAt => { p_advance(mut p); .Some(.ArrowAt) },
+        .HashMinus => { p_advance(mut p); .Some(.HashMinus) },
+        .AtQuestion => { p_advance(mut p); .Some(.AtQuestion) },
+        .AtAt => { p_advance(mut p); .Some(.AtAt) },
+        .QuestionAnd => { p_advance(mut p); .Some(.QuestionAnd) },
+        .QuestionPipe => { p_advance(mut p); .Some(.QuestionPipe) },
+        .Tilde => { p_advance(mut p); .Some(.PGRegexMatch) },
+        .TildeStar => { p_advance(mut p); .Some(.PGRegexIMatch) },
+        .ExclamationMarkTilde => { p_advance(mut p); .Some(.PGRegexNotMatch) },
+        .ExclamationMarkTildeStar => { p_advance(mut p); .Some(.PGRegexNotIMatch) },
+        .CaretAt => { p_advance(mut p); .Some(.PGStartsWith) },
         .Placeholder(ph) => {
-            if ph == "?" { .Question } else { fail Error.parser("unexpected infix token", tw.span) }
+            if ph == "?" {
+                p_advance(mut p)
+                .Some(.Question)
+            } else {
+                fail Error.parser("unexpected infix token", p.peek_span())
+            }
         },
-        .Tilde => .PGRegexMatch,
-        .TildeStar => .PGRegexIMatch,
-        .ExclamationMarkTilde => .PGRegexNotMatch,
-        .ExclamationMarkTildeStar => .PGRegexNotIMatch,
-        .CaretAt => .PGStartsWith,
-        .Word(w) => match w.keyword {
-            .And => .And,
-            .Or => .Or,
-            .Xor => .Xor,
-            .Div => .MyIntegerDivide,
-            _ => fail Error.parser("unexpected infix keyword", tw.span),
+        .Word(w) => {
+            let kw: Keyword = w.keyword
+            match kw {
+                .And => { p_advance(mut p); .Some(.And) },
+                .Or => { p_advance(mut p); .Some(.Or) },
+                .Xor => { p_advance(mut p); .Some(.Xor) },
+                .Div => { p_advance(mut p); .Some(.MyIntegerDivide) },
+                .Is => {
+                    p_advance(mut p)
+                    return p.parse_is_expr(move expr, precedence)?
+                },
+                .In => {
+                    p_advance(mut p)
+                    return p.parse_in_expr(move expr, false)?
+                },
+                .Between => {
+                    p_advance(mut p)
+                    return p.parse_between_expr(move expr, false)?
+                },
+                .Like => {
+                    p_advance(mut p)
+                    return p.parse_like_expr(move expr, false, 0u8, precedence)?
+                },
+                .Ilike => {
+                    p_advance(mut p)
+                    return p.parse_like_expr(move expr, false, 1u8, precedence)?
+                },
+                .Similar => {
+                    if p_parse_keywords2(mut p, .Similar, .To) {
+                        return p.parse_like_expr(move expr, false, 2u8, precedence)?
+                    }
+                    fail Error.parser("unexpected infix keyword", p.peek_span())
+                },
+                .Not => {
+                    p_advance(mut p)
+                    return p.parse_negated_infix(move expr, precedence)?
+                },
+                .Collate => {
+                    p_advance(mut p)
+                    let coll: ObjectName = p.parse_object_name()?
+                    return .Collate { expr: Box.new(move expr), collation: coll }
+                },
+                .At => {
+                    if p_parse_keywords3(mut p, .At, .Time, .Zone) {
+                        let tz: Expr = p.parse_subexpr(precedence)?
+                        return .AtTimeZone { timestamp: Box.new(move expr), time_zone: Box.new(move tz) }
+                    }
+                    fail Error.parser("unexpected infix keyword", p.peek_span())
+                },
+                .Isnull => {
+                    p_advance(mut p)
+                    return .IsNull(Box.new(move expr))
+                },
+                .Notnull => {
+                    p_advance(mut p)
+                    return .IsNotNull(Box.new(move expr))
+                },
+                .Glob => {
+                    p_advance(mut p)
+                    let rhs: Expr = p.parse_subexpr(precedence)?
+                    return .BinaryOp { left: Box.new(move expr), op: .Glob, right: Box.new(move rhs) }
+                },
+                .Match => {
+                    p_advance(mut p)
+                    let rhs: Expr = p.parse_subexpr(precedence)?
+                    return .BinaryOp { left: Box.new(move expr), op: .Match, right: Box.new(move rhs) }
+                },
+                .Regexp => {
+                    p_advance(mut p)
+                    let rhs: Expr = p.parse_subexpr(precedence)?
+                    return .BinaryOp { left: Box.new(move expr), op: .Regexp, right: Box.new(move rhs) }
+                },
+                _ => fail Error.parser("unexpected infix keyword", p.peek_span()),
+            }
         },
-        _ => fail Error.parser("unexpected infix operator", tw.span),
+        _ => fail Error.parser("unexpected infix operator", p.peek_span()),
+    }
+
+    let .Some(op) = op_opt else {
+        fail Error.parser("unexpected infix operator", p.peek_span())
     }
 
     // Handle quantified comparison: `x = ANY(...)`, `x = SOME(...)`, `x > ALL(...)`
-    if is_comparison_op(op) {
-        if p.peek_keyword(.Any) && p.peek_nth_token(1u64) is .LParen {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_quantified_rhs()?
-            return .AnyOp { left: Box.new(move expr), op, right: Box.new(move rhs), is_some: false }
-        }
-        if p.peek_keyword(.Some) && p.peek_nth_token(1u64) is .LParen {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_quantified_rhs()?
-            return .AnyOp { left: Box.new(move expr), op, right: Box.new(move rhs), is_some: true }
-        }
-        if p.peek_keyword(.All) && p.peek_nth_token(1u64) is .LParen {
-            let _ = p.next_token()
-            let rhs: Expr = p.parse_quantified_rhs()?
-            return .AllOp { left: Box.new(move expr), op, right: Box.new(move rhs) }
+    if is_comparison_op(op) && p.peek_nth_token(1u64) is .LParen {
+        if p.peek_token() is .Word(w) && (w.quote_style is .None) {
+            match w.keyword {
+                .Any => {
+                    p_advance(mut p)
+                    let rhs: Expr = p.parse_quantified_rhs()?
+                    return .AnyOp { left: Box.new(move expr), op, right: Box.new(move rhs), is_some: false }
+                },
+                .Some => {
+                    p_advance(mut p)
+                    let rhs: Expr = p.parse_quantified_rhs()?
+                    return .AnyOp { left: Box.new(move expr), op, right: Box.new(move rhs), is_some: true }
+                },
+                .All => {
+                    p_advance(mut p)
+                    let rhs: Expr = p.parse_quantified_rhs()?
+                    return .AllOp { left: Box.new(move expr), op, right: Box.new(move rhs) }
+                },
+                _ => {},
+            }
         }
     }
 
@@ -740,35 +737,127 @@ priv fn Parser.parse_infix(mut p: Parser, move expr: Expr, precedence: u8) -> Ex
     .BinaryOp { left: Box.new(move expr), op, right: Box.new(move rhs) }
 }
 
+priv fn Parser.parse_is_expr(mut p: Parser, move expr: Expr, precedence: u8) -> Expr fails { Error } {
+    let negated: bool = p.parse_keyword(.Not)
+    let kw: Keyword = match p.peek_token() {
+        .Word(w) => w.keyword,
+        _ => .NoKeyword,
+    }
+    match kw {
+        .Null => {
+            p_advance(mut p)
+            if negated { .IsNotNull(Box.new(move expr)) } else { .IsNull(Box.new(move expr)) }
+        },
+        .True => {
+            p_advance(mut p)
+            if negated { .IsNotTrue(Box.new(move expr)) } else { .IsTrue(Box.new(move expr)) }
+        },
+        .False => {
+            p_advance(mut p)
+            if negated { .IsNotFalse(Box.new(move expr)) } else { .IsFalse(Box.new(move expr)) }
+        },
+        .Unknown => {
+            p_advance(mut p)
+            if negated { .IsNotUnknown(Box.new(move expr)) } else { .IsUnknown(Box.new(move expr)) }
+        },
+        .Distinct => {
+            if p_parse_keywords2(mut p, .Distinct, .From) {
+                let rhs: Expr = p.parse_subexpr(precedence)?
+                return if negated {
+                    .IsNotDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
+                } else {
+                    .IsDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
+                }
+            }
+            if p.dialect.supports_sqlite_operators() {
+                let rhs: Expr = p.parse_subexpr(precedence)?
+                return if negated {
+                    .IsDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
+                } else {
+                    .IsNotDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
+                }
+            }
+            fail Error.parser("expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT FROM after IS", p.peek_span())
+        },
+        _ => {
+            if p.dialect.supports_sqlite_operators() {
+                let rhs: Expr = p.parse_subexpr(precedence)?
+                return if negated {
+                    .IsDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
+                } else {
+                    .IsNotDistinctFrom { left: Box.new(move expr), right: Box.new(move rhs) }
+                }
+            }
+            fail Error.parser("expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT FROM after IS", p.peek_span())
+        },
+    }
+}
+
+priv fn Parser.parse_negated_infix(mut p: Parser, move expr: Expr, precedence: u8) -> Expr fails { Error } {
+    let kw: Keyword = match p.peek_token() {
+        .Word(w) => w.keyword,
+        _ => .NoKeyword,
+    }
+    match kw {
+        .In => { p_advance(mut p); p.parse_in_expr(move expr, true)? },
+        .Between => { p_advance(mut p); p.parse_between_expr(move expr, true)? },
+        .Like => { p_advance(mut p); p.parse_like_expr(move expr, true, 0u8, precedence)? },
+        .Ilike => { p_advance(mut p); p.parse_like_expr(move expr, true, 1u8, precedence)? },
+        .Similar => {
+            if p_parse_keywords2(mut p, .Similar, .To) {
+                p.parse_like_expr(move expr, true, 2u8, precedence)?
+            } else {
+                fail Error.parser("expected TO after NOT SIMILAR", p.peek_span())
+            }
+        },
+        .Glob => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(precedence)?
+            .BinaryOp { left: Box.new(move expr), op: .NotGlob, right: Box.new(move rhs) }
+        },
+        .Match => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(precedence)?
+            .BinaryOp { left: Box.new(move expr), op: .NotMatch, right: Box.new(move rhs) }
+        },
+        .Regexp => {
+            p_advance(mut p)
+            let rhs: Expr = p.parse_subexpr(precedence)?
+            .BinaryOp { left: Box.new(move expr), op: .NotRegexp, right: Box.new(move rhs) }
+        },
+        _ => fail Error.parser("unexpected infix keyword after NOT", p.peek_span()),
+    }
+}
+
 priv fn Parser.parse_quantified_rhs(mut p: Parser) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     let rhs: Expr = if p.peek_keyword(.Select) || p.peek_keyword(.With) || p.peek_keyword(.Values) {
         .Subquery(Box.new(p.parse_query()?))
     } else {
         p.parse_expr()?
     }
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     rhs
 }
 
 priv fn Parser.parse_in_expr(mut p: Parser, move expr: Expr, negated: bool) -> Expr fails { Error } {
-    p.expect_token(.LParen)?
+    p_expect_lparen(mut p)?
     if p.peek_keyword(.Select) || p.peek_keyword(.With) || p.peek_keyword(.Values) {
         let q: Query = p.parse_query()?
-        p.expect_token(.RParen)?
+        p_expect_rparen(mut p)?
         return .InSubquery { expr: Box.new(move expr), subquery: Box.new(move q), negated }
     }
-    let list: Vec<Expr> = []
-    if p.consume_token(.RParen) {
-        return .InList { expr: Box.new(move expr), list, negated }
+    if p_consume_rparen(mut p) {
+        return .InList { expr: Box.new(move expr), list: [], negated }
     }
+    let list: Vec<Expr> = Vec.with_capacity<Expr>(4u64)
     while true {
         list.push(p.parse_expr()?)
-        if !p.consume_token(.Comma) {
+        if !p_consume_comma(mut p) {
             break
         }
     }
-    p.expect_token(.RParen)?
+    p_expect_rparen(mut p)?
     .InList { expr: Box.new(move expr), list, negated }
 }
 
@@ -790,12 +879,12 @@ priv fn Parser.parse_like_expr(
 ) -> Expr fails { Error } {
     let pattern: Expr = p.parse_subexpr(precedence)?
     let escape_char: Option<str> = if p.parse_keyword(.Escape) {
-        let tw: TokenWithSpan = p.next_token()
-        if tw.token is .SingleQuotedString(s) {
-            .Some(s)
-        } else {
-            fail Error.parser("expected string literal after ESCAPE", tw.span)
+        let esc: str = match p.peek_token() {
+            .SingleQuotedString(s) => s.clone(),
+            _ => fail Error.parser("expected string literal after ESCAPE", p.peek_span()),
         }
+        p_advance(mut p)
+        .Some(esc)
     } else {
         .None
     }

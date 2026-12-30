@@ -251,273 +251,339 @@ pub enum Keyword {
 /// Convert ASCII letters in `s` to uppercase into a new `str`.
 pub fn to_ascii_upper(s: str) -> str {
     let bs: [u8] = s
-    let n: u64 = bs.len()
-    let has_lower: bool = for i in 0u64..n {
-        let b: u8 = bs[i]
+    let n: u64 = bs.len
+    let first_lower: u64 = 0u64
+    while first_lower < n {
+        let b: u8 = bs[first_lower]
         if b >= 'a' && b <= 'z' {
-            break true
+            break
         }
-    } else {
-        false
+        first_lower += 1u64
     }
-    if !has_lower {
+    if first_lower == n {
         return s.clone()
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-    for i in 0u64..n {
-        let b: u8 = bs[i]
-        if b >= 'a' && b <= 'z' {
-            out.push_byte(b - 32u8)
-        } else {
-            out.push_byte(b)
-        }
+    if first_lower > 0u64 {
+        out.push_bytes(bs[0..first_lower])
     }
-    out.to_str() ?? s.clone()
+    let i: u64 = first_lower
+    while i < n {
+        let b: u8 = bs[i]
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Case-insensitive SQL keyword lookup. Returns `Keyword.NoKeyword` if not recognized.
-pub fn lookup_keyword(raw: str) -> Keyword {
-    let n: u64 = raw.len()
-    if n < 2u64 || n > 16u64 {
-        return .NoKeyword
-    }
-    let up: str = to_ascii_upper(raw)
-    match up {
-        "ABORT" => .Abort,
-        "ACTION" => .Action,
-        "ADD" => .Add,
-        "ALL" => .All,
-        "ALTER" => .Alter,
-        "ALWAYS" => .Always,
-        "ANALYSE" => .Analyse,
-        "ANALYZE" => .Analyze,
-        "AND" => .And,
-        "ANY" => .Any,
-        "ARRAY" => .Array,
-        "AS" => .As,
-        "ASC" => .Asc,
-        "AT" => .At,
-        "AUTOINCREMENT" => .Autoincrement,
-        "AUTO_INCREMENT" => .AutoIncrement,
-        "BEGIN" => .Begin,
-        "BETWEEN" => .Between,
-        "BIGINT" => .Bigint,
-        "BIGSERIAL" => .Bigserial,
-        "BINARY" => .Binary,
-        "BLOB" => .Blob,
-        "BOOL" => .Bool,
-        "BOOLEAN" => .Boolean,
-        "BOTH" => .Both,
-        "BY" => .By,
-        "BYTEA" => .Bytea,
-        "CASCADE" => .Cascade,
-        "CASE" => .Case,
-        "CAST" => .Cast,
-        "CENTURY" => .Century,
-        "CHAIN" => .Chain,
-        "CHAR" => .Char,
-        "CHARACTER" => .Character,
-        "CHECK" => .Check,
-        "COLLATE" => .Collate,
-        "COLUMN" => .Column,
-        "COMMIT" => .Commit,
-        "COMMITTED" => .Committed,
-        "CONCURRENTLY" => .Concurrently,
-        "CONFLICT" => .Conflict,
-        "CONSTRAINT" => .Constraint,
-        "CREATE" => .Create,
-        "CROSS" => .Cross,
-        "CURRENT" => .Current,
-        "DATE" => .Date,
-        "DAY" => .Day,
-        "DEC" => .Dec,
-        "DECIMAL" => .Decimal,
-        "DEFAULT" => .Default,
-        "DEFERRED" => .Deferred,
-        "DELETE" => .Delete,
-        "DESC" => .Desc,
-        "DISTINCT" => .Distinct,
-        "DIV" => .Div,
-        "DO" => .Do,
-        "DOUBLE" => .Double,
-        "DOW" => .Dow,
-        "DOY" => .Doy,
-        "DROP" => .Drop,
-        "DUPLICATE" => .Duplicate,
-        "ELSE" => .Else,
-        "END" => .End,
-        "EPOCH" => .Epoch,
-        "ESCAPE" => .Escape,
-        "EXCEPT" => .Except,
-        "EXCLUDE" => .Exclude,
-        "EXCLUSIVE" => .Exclusive,
-        "EXISTS" => .Exists,
-        "EXPLAIN" => .Explain,
-        "EXTRACT" => .Extract,
-        "FAIL" => .Fail,
-        "FALSE" => .False,
-        "FETCH" => .Fetch,
-        "FILTER" => .Filter,
-        "FIRST" => .First,
-        "FLOAT" => .Float,
-        "FOLLOWING" => .Following,
-        "FOR" => .For,
-        "FOREIGN" => .Foreign,
-        "FORMAT" => .Format,
-        "FROM" => .From,
-        "FULL" => .Full,
-        "GENERATED" => .Generated,
-        "GLOB" => .Glob,
-        "GROUP" => .Group,
-        "GROUPS" => .Groups,
-        "HAVING" => .Having,
-        "HOUR" => .Hour,
-        "IDENTITY" => .Identity,
-        "IF" => .If,
-        "IGNORE" => .Ignore,
-        "ILIKE" => .Ilike,
-        "IMMEDIATE" => .Immediate,
-        "IN" => .In,
-        "INDEX" => .Index,
-        "INNER" => .Inner,
-        "INSERT" => .Insert,
-        "INT" => .Int,
-        "INTEGER" => .Integer,
-        "INTERSECT" => .Intersect,
-        "INTERVAL" => .Interval,
-        "INTO" => .Into,
-        "IS" => .Is,
-        "ISNULL" => .Isnull,
-        "ISOLATION" => .Isolation,
-        "JOIN" => .Join,
-        "JSON" => .Json,
-        "JSONB" => .Jsonb,
-        "KEY" => .Key,
-        "LAST" => .Last,
-        "LATERAL" => .Lateral,
-        "LEADING" => .Leading,
-        "LEFT" => .Left,
-        "LEVEL" => .Level,
-        "LIKE" => .Like,
-        "LIMIT" => .Limit,
-        "LOCKED" => .Locked,
-        "MATCH" => .Match,
-        "MATERIALIZED" => .Materialized,
-        "MICROSECOND" => .Microsecond,
-        "MILLISECOND" => .Millisecond,
-        "MINUTE" => .Minute,
-        "MONTH" => .Month,
-        "NATURAL" => .Natural,
-        "NEXT" => .Next,
-        "NO" => .No,
-        "NOT" => .Not,
-        "NOTHING" => .Nothing,
-        "NOTNULL" => .Notnull,
-        "NOWAIT" => .Nowait,
-        "NULL" => .Null,
-        "NULLS" => .Nulls,
-        "NUMERIC" => .Numeric,
-        "OF" => .Of,
-        "OFFSET" => .Offset,
-        "ON" => .On,
-        "ONLY" => .Only,
-        "OR" => .Or,
-        "ORDER" => .Order,
-        "OTHERS" => .Others,
-        "OUTER" => .Outer,
-        "OVER" => .Over,
-        "PARTITION" => .Partition,
-        "PLAN" => .Plan,
-        "POSITION" => .Position,
-        "PRECEDING" => .Preceding,
-        "PRECISION" => .Precision,
-        "PRIMARY" => .Primary,
-        "QUALIFY" => .Qualify,
-        "QUARTER" => .Quarter,
-        "QUERY" => .Query,
-        "RANGE" => .Range,
-        "READ" => .Read,
-        "REAL" => .Real,
-        "RECURSIVE" => .Recursive,
-        "REFERENCES" => .References,
-        "REGEXP" => .Regexp,
-        "RELEASE" => .Release,
-        "RENAME" => .Rename,
-        "REPEATABLE" => .Repeatable,
-        "REPLACE" => .Replace,
-        "RESTRICT" => .Restrict,
-        "RETURNING" => .Returning,
-        "RIGHT" => .Right,
-        "ROLLBACK" => .Rollback,
-        "ROW" => .Row,
-        "ROWS" => .Rows,
-        "SAVEPOINT" => .Savepoint,
-        "SECOND" => .Second,
-        "SELECT" => .Select,
-        "SERIAL" => .Serial,
-        "SERIALIZABLE" => .Serializable,
-        "SET" => .Set,
-        "SHARE" => .Share,
-        "SIGNED" => .Signed,
-        "SIMILAR" => .Similar,
-        "SKIP" => .Skip,
-        "SMALLINT" => .Smallint,
-        "SOME" => .Some,
-        "START" => .Start,
-        "STORED" => .Stored,
-        "SUBSTRING" => .Substring,
-        "TABLE" => .Table,
-        "TEMP" => .Temp,
-        "TEMPORARY" => .Temporary,
-        "TEXT" => .Text,
-        "THEN" => .Then,
-        "TIES" => .Ties,
-        "TIME" => .Time,
-        "TIMESTAMP" => .Timestamp,
-        "TIMEZONE" => .Timezone,
-        "TIMEZONE_HOUR" => .TimezoneHour,
-        "TIMEZONE_MINUTE" => .TimezoneMinute,
-        "TINYINT" => .Tinyint,
-        "TO" => .To,
-        "TRAILING" => .Trailing,
-        "TRANSACTION" => .Transaction,
-        "TRIM" => .Trim,
-        "TRUE" => .True,
-        "UNBOUNDED" => .Unbounded,
-        "UNCOMMITTED" => .Uncommitted,
-        "UNION" => .Union,
-        "UNIQUE" => .Unique,
-        "UNKNOWN" => .Unknown,
-        "UNSIGNED" => .Unsigned,
-        "UPDATE" => .Update,
-        "USING" => .Using,
-        "UUID" => .Uuid,
-        "VALUE" => .Value,
-        "VALUES" => .Values,
-        "VARBINARY" => .Varbinary,
-        "VARCHAR" => .Varchar,
-        "VARYING" => .Varying,
-        "VERBOSE" => .Verbose,
-        "VIEW" => .View,
-        "VIRTUAL" => .Virtual,
-        "WEEK" => .Week,
-        "WHEN" => .When,
-        "WHERE" => .Where,
-        "WINDOW" => .Window,
-        "WITH" => .With,
-        "WITHIN" => .Within,
-        "WITHOUT" => .Without,
-        "WORK" => .Work,
-        "WRITE" => .Write,
-        "XOR" => .Xor,
-        "YEAR" => .Year,
-        "ZEROFILL" => .Zerofill,
-        "ZONE" => .Zone,
+/// Zero-allocation case-insensitive SQL keyword lookup directly over a `[u8]` slice using
+/// length dispatch and SWAR `& 0xDF` packed integer matching (exact for pure `[A-Z]` keywords,
+/// with exact ASCII case-insensitive verification for underscore keywords).
+@overflow(wrap)
+pub fn lookup_keyword_bytes(bs: [u8]) -> Keyword {
+    let n: u64 = bs.len
+    match n {
+        2u64 => match std.bytes.load_u16_le(bs, 0u64) & 0xDFDFu16 {
+            0x5341u16 => .As, // AS
+            0x5441u16 => .At, // AT
+            0x5942u16 => .By, // BY
+            0x4f44u16 => .Do, // DO
+            0x4649u16 => .If, // IF
+            0x4e49u16 => .In, // IN
+            0x5349u16 => .Is, // IS
+            0x4f4eu16 => .No, // NO
+            0x464fu16 => .Of, // OF
+            0x4e4fu16 => .On, // ON
+            0x524fu16 => .Or, // OR
+            0x4f54u16 => .To, // TO
+            _ => .NoKeyword,
+        },
+        3u64 => match std.bytes.load_u24_le(bs, 0u64) & 0x00DFDFDFu32 {
+            0x00444441u32 => .Add, // ADD
+            0x004c4c41u32 => .All, // ALL
+            0x00444e41u32 => .And, // AND
+            0x00594e41u32 => .Any, // ANY
+            0x00435341u32 => .Asc, // ASC
+            0x00594144u32 => .Day, // DAY
+            0x00434544u32 => .Dec, // DEC
+            0x00564944u32 => .Div, // DIV
+            0x00574f44u32 => .Dow, // DOW
+            0x00594f44u32 => .Doy, // DOY
+            0x00444e45u32 => .End, // END
+            0x00524f46u32 => .For, // FOR
+            0x00544e49u32 => .Int, // INT
+            0x0059454bu32 => .Key, // KEY
+            0x00544f4eu32 => .Not, // NOT
+            0x00574f52u32 => .Row, // ROW
+            0x00544553u32 => .Set, // SET
+            0x00524f58u32 => .Xor, // XOR
+            _ => .NoKeyword,
+        },
+        4u64 => match std.bytes.load_u32_le(bs, 0u64) & 0xDFDFDFDFu32 {
+            0x424f4c42u32 => .Blob, // BLOB
+            0x4c4f4f42u32 => .Bool, // BOOL
+            0x48544f42u32 => .Both, // BOTH
+            0x45534143u32 => .Case, // CASE
+            0x54534143u32 => .Cast, // CAST
+            0x52414843u32 => .Char, // CHAR
+            0x45544144u32 => .Date, // DATE
+            0x43534544u32 => .Desc, // DESC
+            0x504f5244u32 => .Drop, // DROP
+            0x45534c45u32 => .Else, // ELSE
+            0x4c494146u32 => .Fail, // FAIL
+            0x4d4f5246u32 => .From, // FROM
+            0x4c4c5546u32 => .Full, // FULL
+            0x424f4c47u32 => .Glob, // GLOB
+            0x52554f48u32 => .Hour, // HOUR
+            0x4f544e49u32 => .Into, // INTO
+            0x4e494f4au32 => .Join, // JOIN
+            0x4e4f534au32 => .Json, // JSON
+            0x5453414cu32 => .Last, // LAST
+            0x5446454cu32 => .Left, // LEFT
+            0x454b494cu32 => .Like, // LIKE
+            0x5458454eu32 => .Next, // NEXT
+            0x4c4c554eu32 => .Null, // NULL
+            0x594c4e4fu32 => .Only, // ONLY
+            0x5245564fu32 => .Over, // OVER
+            0x4e414c50u32 => .Plan, // PLAN
+            0x44414552u32 => .Read, // READ
+            0x4c414552u32 => .Real, // REAL
+            0x53574f52u32 => .Rows, // ROWS
+            0x50494b53u32 => .Skip, // SKIP
+            0x454d4f53u32 => .Some, // SOME
+            0x504d4554u32 => .Temp, // TEMP
+            0x54584554u32 => .Text, // TEXT
+            0x4e454854u32 => .Then, // THEN
+            0x53454954u32 => .Ties, // TIES
+            0x454d4954u32 => .Time, // TIME
+            0x4d495254u32 => .Trim, // TRIM
+            0x45555254u32 => .True, // TRUE
+            0x44495555u32 => .Uuid, // UUID
+            0x57454956u32 => .View, // VIEW
+            0x4b454557u32 => .Week, // WEEK
+            0x4e454857u32 => .When, // WHEN
+            0x48544957u32 => .With, // WITH
+            0x4b524f57u32 => .Work, // WORK
+            0x52414559u32 => .Year, // YEAR
+            0x454e4f5au32 => .Zone, // ZONE
+            _ => .NoKeyword,
+        },
+        5u64 => match (std.bytes.load_u32_le(bs, 0u64).to_u64() | (bs[4].to_u64() << 32u64)) & 0x000000DFDFDFDFDFu64 {
+            0x00000054524f4241u64 => .Abort, // ABORT
+            0x0000005245544c41u64 => .Alter, // ALTER
+            0x0000005941525241u64 => .Array, // ARRAY
+            0x0000004e49474542u64 => .Begin, // BEGIN
+            0x0000004145545942u64 => .Bytea, // BYTEA
+            0x0000004e49414843u64 => .Chain, // CHAIN
+            0x0000004b43454843u64 => .Check, // CHECK
+            0x00000053534f5243u64 => .Cross, // CROSS
+            0x00000048434f5045u64 => .Epoch, // EPOCH
+            0x00000045534c4146u64 => .False, // FALSE
+            0x0000004843544546u64 => .Fetch, // FETCH
+            0x0000005453524946u64 => .First, // FIRST
+            0x00000054414f4c46u64 => .Float, // FLOAT
+            0x00000050554f5247u64 => .Group, // GROUP
+            0x000000454b494c49u64 => .Ilike, // ILIKE
+            0x0000005845444e49u64 => .Index, // INDEX
+            0x00000052454e4e49u64 => .Inner, // INNER
+            0x000000424e4f534au64 => .Jsonb, // JSONB
+            0x0000004c4556454cu64 => .Level, // LEVEL
+            0x00000054494d494cu64 => .Limit, // LIMIT
+            0x000000484354414du64 => .Match, // MATCH
+            0x00000048544e4f4du64 => .Month, // MONTH
+            0x000000534c4c554eu64 => .Nulls, // NULLS
+            0x000000524544524fu64 => .Order, // ORDER
+            0x000000524554554fu64 => .Outer, // OUTER
+            0x0000005952455551u64 => .Query, // QUERY
+            0x00000045474e4152u64 => .Range, // RANGE
+            0x0000005448474952u64 => .Right, // RIGHT
+            0x0000004552414853u64 => .Share, // SHARE
+            0x0000005452415453u64 => .Start, // START
+            0x000000454c424154u64 => .Table, // TABLE
+            0x0000004e4f494e55u64 => .Union, // UNION
+            0x000000474e495355u64 => .Using, // USING
+            0x00000045554c4156u64 => .Value, // VALUE
+            0x0000004552454857u64 => .Where, // WHERE
+            0x0000004554495257u64 => .Write, // WRITE
+            _ => .NoKeyword,
+        },
+        6u64 => match (std.bytes.load_u32_le(bs, 0u64).to_u64() | (std.bytes.load_u16_le(bs, 4u64).to_u64() << 32u64)) & 0x0000DFDFDFDFDFDFu64 {
+            0x00004e4f49544341u64 => .Action, // ACTION
+            0x0000535941574c41u64 => .Always, // ALWAYS
+            0x0000544e49474942u64 => .Bigint, // BIGINT
+            0x00005952414e4942u64 => .Binary, // BINARY
+            0x00004e4d554c4f43u64 => .Column, // COLUMN
+            0x000054494d4d4f43u64 => .Commit, // COMMIT
+            0x0000455441455243u64 => .Create, // CREATE
+            0x00004554454c4544u64 => .Delete, // DELETE
+            0x0000454c42554f44u64 => .Double, // DOUBLE
+            0x0000455041435345u64 => .Escape, // ESCAPE
+            0x0000545045435845u64 => .Except, // EXCEPT
+            0x0000535453495845u64 => .Exists, // EXISTS
+            0x00005245544c4946u64 => .Filter, // FILTER
+            0x000054414d524f46u64 => .Format, // FORMAT
+            0x00005350554f5247u64 => .Groups, // GROUPS
+            0x0000474e49564148u64 => .Having, // HAVING
+            0x000045524f4e4749u64 => .Ignore, // IGNORE
+            0x0000545245534e49u64 => .Insert, // INSERT
+            0x00004c4c554e5349u64 => .Isnull, // ISNULL
+            0x000044454b434f4cu64 => .Locked, // LOCKED
+            0x00004554554e494du64 => .Minute, // MINUTE
+            0x0000544941574f4eu64 => .Nowait, // NOWAIT
+            0x000054455346464fu64 => .Offset, // OFFSET
+            0x000053524548544fu64 => .Others, // OTHERS
+            0x0000505845474552u64 => .Regexp, // REGEXP
+            0x0000454d414e4552u64 => .Rename, // RENAME
+            0x0000444e4f434553u64 => .Second, // SECOND
+            0x00005443454c4553u64 => .Select, // SELECT
+            0x00004c4149524553u64 => .Serial, // SERIAL
+            0x000044454e474953u64 => .Signed, // SIGNED
+            0x00004445524f5453u64 => .Stored, // STORED
+            0x0000455551494e55u64 => .Unique, // UNIQUE
+            0x0000455441445055u64 => .Update, // UPDATE
+            0x00005345554c4156u64 => .Values, // VALUES
+            0x0000574f444e4957u64 => .Window, // WINDOW
+            0x00004e4948544957u64 => .Within, // WITHIN
+            _ => .NoKeyword,
+        },
+        7u64 => match (std.bytes.load_u32_le(bs, 0u64).to_u64() | (std.bytes.load_u24_le(bs, 4u64).to_u64() << 32u64)) & 0x00DFDFDFDFDFDFDFu64 {
+            0x004553594c414e41u64 => .Analyse, // ANALYSE
+            0x00455a594c414e41u64 => .Analyze, // ANALYZE
+            0x004e454557544542u64 => .Between, // BETWEEN
+            0x004e41454c4f4f42u64 => .Boolean, // BOOLEAN
+            0x0045444143534143u64 => .Cascade, // CASCADE
+            0x00595255544e4543u64 => .Century, // CENTURY
+            0x004554414c4c4f43u64 => .Collate, // COLLATE
+            0x00544e4552525543u64 => .Current, // CURRENT
+            0x004c414d49434544u64 => .Decimal, // DECIMAL
+            0x00544c5541464544u64 => .Default, // DEFAULT
+            0x004544554c435845u64 => .Exclude, // EXCLUDE
+            0x004e49414c505845u64 => .Explain, // EXPLAIN
+            0x0054434152545845u64 => .Extract, // EXTRACT
+            0x004e474945524f46u64 => .Foreign, // FOREIGN
+            0x0052454745544e49u64 => .Integer, // INTEGER
+            0x004c41524554414cu64 => .Lateral, // LATERAL
+            0x00474e494441454cu64 => .Leading, // LEADING
+            0x004c41525554414eu64 => .Natural, // NATURAL
+            0x00474e4948544f4eu64 => .Nothing, // NOTHING
+            0x004c4c554e544f4eu64 => .Notnull, // NOTNULL
+            0x00434952454d554eu64 => .Numeric, // NUMERIC
+            0x005952414d495250u64 => .Primary, // PRIMARY
+            0x005946494c415551u64 => .Qualify, // QUALIFY
+            0x0052455452415551u64 => .Quarter, // QUARTER
+            0x00455341454c4552u64 => .Release, // RELEASE
+            0x004543414c504552u64 => .Replace, // REPLACE
+            0x0052414c494d4953u64 => .Similar, // SIMILAR
+            0x00544e49594e4954u64 => .Tinyint, // TINYINT
+            0x004e574f4e4b4e55u64 => .Unknown, // UNKNOWN
+            0x0052414843524156u64 => .Varchar, // VARCHAR
+            0x00474e4959524156u64 => .Varying, // VARYING
+            0x0045534f42524556u64 => .Verbose, // VERBOSE
+            0x004c415554524956u64 => .Virtual, // VIRTUAL
+            0x0054554f48544957u64 => .Without, // WITHOUT
+            _ => .NoKeyword,
+        },
+        8u64 => match std.bytes.load_u64_le(bs, 0u64) & 0xDFDFDFDFDFDFDFDFu64 {
+            0x5443494c464e4f43u64 => .Conflict, // CONFLICT
+            0x4445525245464544u64 => .Deferred, // DEFERRED
+            0x54434e4954534944u64 => .Distinct, // DISTINCT
+            0x595449544e454449u64 => .Identity, // IDENTITY
+            0x4c41565245544e49u64 => .Interval, // INTERVAL
+            0x4e4f495449534f50u64 => .Position, // POSITION
+            0x5443495254534552u64 => .Restrict, // RESTRICT
+            0x4b4341424c4c4f52u64 => .Rollback, // ROLLBACK
+            0x544e494c4c414d53u64 => .Smallint, // SMALLINT
+            0x454e4f5a454d4954u64 => .Timezone, // TIMEZONE
+            0x474e494c49415254u64 => .Trailing, // TRAILING
+            0x44454e4749534e55u64 => .Unsigned, // UNSIGNED
+            0x4c4c49464f52455au64 => .Zerofill, // ZEROFILL
+            _ => .NoKeyword,
+        },
+        9u64 => {
+            let w0: u64 = std.bytes.load_u64_le(bs, 0u64) & 0xDFDFDFDFDFDFDFDFu64
+            let t: u8 = bs[8] & 0xDFu8
+            match w0 {
+                0x4149524553474942u64 => if t == 0x4cu8 { .Bigserial } else { .NoKeyword }, // BIGSERIAL
+                0x4554434152414843u64 => if t == 0x52u8 { .Character } else { .NoKeyword }, // CHARACTER
+                0x455454494d4d4f43u64 => if t == 0x44u8 { .Committed } else { .NoKeyword }, // COMMITTED
+                0x544143494c505544u64 => if t == 0x45u8 { .Duplicate } else { .NoKeyword }, // DUPLICATE
+                0x564953554c435845u64 => if t == 0x45u8 { .Exclusive } else { .NoKeyword }, // EXCLUSIVE
+                0x4e49574f4c4c4f46u64 => if t == 0x47u8 { .Following } else { .NoKeyword }, // FOLLOWING
+                0x45544152454e4547u64 => if t == 0x44u8 { .Generated } else { .NoKeyword }, // GENERATED
+                0x54414944454d4d49u64 => if t == 0x45u8 { .Immediate } else { .NoKeyword }, // IMMEDIATE
+                0x4345535245544e49u64 => if t == 0x54u8 { .Intersect } else { .NoKeyword }, // INTERSECT
+                0x4f4954414c4f5349u64 => if t == 0x4eu8 { .Isolation } else { .NoKeyword }, // ISOLATION
+                0x4f49544954524150u64 => if t == 0x4eu8 { .Partition } else { .NoKeyword }, // PARTITION
+                0x4e49444543455250u64 => if t == 0x47u8 { .Preceding } else { .NoKeyword }, // PRECEDING
+                0x4f49534943455250u64 => if t == 0x4eu8 { .Precision } else { .NoKeyword }, // PRECISION
+                0x5649535255434552u64 => if t == 0x45u8 { .Recursive } else { .NoKeyword }, // RECURSIVE
+                0x4e494e5255544552u64 => if t == 0x47u8 { .Returning } else { .NoKeyword }, // RETURNING
+                0x4e494f5045564153u64 => if t == 0x54u8 { .Savepoint } else { .NoKeyword }, // SAVEPOINT
+                0x4e49525453425553u64 => if t == 0x47u8 { .Substring } else { .NoKeyword }, // SUBSTRING
+                0x5241524f504d4554u64 => if t == 0x59u8 { .Temporary } else { .NoKeyword }, // TEMPORARY
+                0x4d415453454d4954u64 => if t == 0x50u8 { .Timestamp } else { .NoKeyword }, // TIMESTAMP
+                0x45444e554f424e55u64 => if t == 0x44u8 { .Unbounded } else { .NoKeyword }, // UNBOUNDED
+                0x52414e4942524156u64 => if t == 0x59u8 { .Varbinary } else { .NoKeyword }, // VARBINARY
+                _ => .NoKeyword,
+            }
+        },
+        10u64 => {
+            let w0: u64 = std.bytes.load_u64_le(bs, 0u64) & 0xDFDFDFDFDFDFDFDFu64
+            let t: u16 = std.bytes.load_u16_le(bs, 8u64) & 0xDFDFu16
+            match w0 {
+                0x49415254534e4f43u64 => if t == 0x544eu16 { .Constraint } else { .NoKeyword }, // CONSTRAINT
+                0x434e455245464552u64 => if t == 0x5345u16 { .References } else { .NoKeyword }, // REFERENCES
+                0x4241544145504552u64 => if t == 0x454cu16 { .Repeatable } else { .NoKeyword }, // REPEATABLE
+                _ => .NoKeyword,
+            }
+        },
+        11u64 => {
+            let w0: u64 = std.bytes.load_u64_le(bs, 0u64) & 0xDFDFDFDFDFDFDFDFu64
+            let t: u32 = std.bytes.load_u24_le(bs, 8u64) & 0x00DFDFDFu32
+            match w0 {
+                0x4345534f5243494du64 => if t == 0x00444e4fu32 { .Microsecond } else { .NoKeyword }, // MICROSECOND
+                0x434553494c4c494du64 => if t == 0x00444e4fu32 { .Millisecond } else { .NoKeyword }, // MILLISECOND
+                0x544341534e415254u64 => if t == 0x004e4f49u32 { .Transaction } else { .NoKeyword }, // TRANSACTION
+                0x54494d4d4f434e55u64 => if t == 0x00444554u32 { .Uncommitted } else { .NoKeyword }, // UNCOMMITTED
+                _ => .NoKeyword,
+            }
+        },
+        12u64 => {
+            let w0: u64 = std.bytes.load_u64_le(bs, 0u64) & 0xDFDFDFDFDFDFDFDFu64
+            let t: u32 = std.bytes.load_u32_le(bs, 8u64) & 0xDFDFDFDFu32
+            match w0 {
+                0x45525255434e4f43u64 => if t == 0x594c544eu32 { .Concurrently } else { .NoKeyword }, // CONCURRENTLY
+                0x4c4149524554414du64 => if t == 0x44455a49u32 { .Materialized } else { .NoKeyword }, // MATERIALIZED
+                0x5a494c4149524553u64 => if t == 0x454c4241u32 { .Serializable } else { .NoKeyword }, // SERIALIZABLE
+                _ => .NoKeyword,
+            }
+        },
+        13u64 => {
+            if std.bytes.eq_ignore_ascii_case(bs, 0u64, 13u64, "AUTOINCREMENT") { .Autoincrement }
+            else if std.bytes.eq_ignore_ascii_case(bs, 0u64, 13u64, "TIMEZONE_HOUR") { .TimezoneHour }
+            else { .NoKeyword }
+        },
+        14u64 => {
+            if std.bytes.eq_ignore_ascii_case(bs, 0u64, 14u64, "AUTO_INCREMENT") { .AutoIncrement }
+            else { .NoKeyword }
+        },
+        15u64 => {
+            if std.bytes.eq_ignore_ascii_case(bs, 0u64, 15u64, "TIMEZONE_MINUTE") { .TimezoneMinute }
+            else { .NoKeyword }
+        },
         _ => .NoKeyword,
     }
 }
 
+/// Case-insensitive SQL keyword lookup. Returns `Keyword.NoKeyword` if not recognized.
+@inline
+pub fn lookup_keyword(raw: str) -> Keyword {
+    let bs: [u8] = raw
+    lookup_keyword_bytes(bs)
+}
+
 /// Keywords that cannot be used as an implicit (without `AS`) table alias.
+@inline
 pub fn is_reserved_for_table_alias(kw: Keyword) -> bool {
     match kw {
         .Select | .From | .Where | .Group | .Having | .Order | .Limit | .Offset | .Fetch
@@ -529,6 +595,7 @@ pub fn is_reserved_for_table_alias(kw: Keyword) -> bool {
 }
 
 /// Keywords that cannot be used as an implicit (without `AS`) column alias.
+@inline
 pub fn is_reserved_for_column_alias(kw: Keyword) -> bool {
     match kw {
         .Select | .From | .Where | .Group | .Having | .Order | .Limit | .Offset | .Fetch
