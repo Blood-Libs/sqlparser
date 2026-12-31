@@ -1,5 +1,7 @@
 # `sqlparser` — Multi-Dialect SQL Lexer, Parser, AST, Formatter & Analyzer for Blood
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/sqlparser.svg)](https://bloodpkg.org/pkg/blood-libs/sqlparser/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/sqlparser@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
