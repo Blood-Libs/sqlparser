@@ -1,0 +1,32 @@
+# sqlparser (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) multi-dialect SQL lexer, parser, AST, formatter, and analyzer
+
+- Version: v0.2.0
+- Package name: sqlparser
+- Install: `blood pkg add github:Blood-Libs/sqlparser@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/sqlparser
+- Docs: https://blood-libs.github.io/sqlparser/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.852 ms vs Rust 5.560 ms (6.53x Rust/Blood)
+- WASM32: Blood 1.563 ms vs Rust 6.746 ms
+- Native ELF: Blood 379.1 KiB vs Rust 2575.5 KiB (-85%)
+- Peak RSS: Blood 2216 KiB vs Rust 4588 KiB (-52%)
+
+## Modules (11 source files, 8661 LOC, 21 pub fn)
+- `analyze.blood` (639 LOC, 11 pub fn, 2 pub types)
+- `ast.blood` (792 LOC, 0 pub fn, 69 pub types)
+- `dialect.blood` (281 LOC, 0 pub fn, 2 pub types)
+- `format.blood` (1562 LOC, 1 pub fn, 0 pub types)
+- `keywords.blood` (607 LOC, 5 pub fn, 1 pub types)
+- `parser.blood` (644 LOC, 3 pub fn, 2 pub types)
+- `parser_dml_ddl.blood` (694 LOC, 0 pub fn, 0 pub types)
+- `parser_expr.blood` (896 LOC, 0 pub fn, 0 pub types)
+- `parser_query.blood` (615 LOC, 0 pub fn, 0 pub types)
+- `span.blood` (84 LOC, 0 pub fn, 4 pub types)
+- `tokenizer.blood` (962 LOC, 1 pub fn, 3 pub types)
